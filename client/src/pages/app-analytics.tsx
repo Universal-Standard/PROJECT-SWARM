@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
 import {
   Card,
   CardContent,
@@ -49,10 +50,10 @@ export default function AppAnalytics() {
     queryKey: [`/api/analytics/costs`, dateRange],
     queryFn: async () => {
       const { start, end } = getDateRange();
-      const response = await fetch(
+      const response = await apiRequest(
+        "GET",
         `/api/analytics/costs?startDate=${start.toISOString()}&endDate=${end.toISOString()}`
       );
-      if (!response.ok) throw new Error("Failed to fetch cost analytics");
       return response.json();
     },
   });
@@ -61,10 +62,10 @@ export default function AppAnalytics() {
     queryKey: [`/api/analytics/usage`, dateRange],
     queryFn: async () => {
       const { start, end } = getDateRange();
-      const response = await fetch(
+      const response = await apiRequest(
+        "GET",
         `/api/analytics/usage?startDate=${start.toISOString()}&endDate=${end.toISOString()}`
       );
-      if (!response.ok) throw new Error("Failed to fetch usage stats");
       return response.json();
     },
   });
