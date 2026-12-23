@@ -1,23 +1,23 @@
 # Stage 1: Dependencies
-FROM node:26-alpine AS deps
+FROM node:22-alpine AS deps
 WORKDIR /app
 
 # Copy package files
 COPY package.json package-lock.json ./
 
 # Install production dependencies without running lifecycle scripts
-RUN npm ci --omit=dev --ignore-scripts && \
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund --legacy-peer-deps && \
     npm cache clean --force
 
 # Stage 2: Builder
-FROM node:26-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Copy package files
 COPY package.json package-lock.json ./
 
 # Install all dependencies (including dev)
-RUN npm ci
+RUN npm ci --ignore-scripts --no-audit --no-fund --legacy-peer-deps
 
 # Copy source code
 COPY . .
@@ -25,8 +25,25 @@ COPY . .
 # Build client and server
 RUN npm run build
 
-# Stage 3: Runner (Production)
-FROM node:26-alpine AS runner
+# Stage 3: Development (explicit --target development)
+FROM node:22-alpine AS development
+WORKDIR /app
+
+# Install dependencies
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund --legacy-peer-deps
+
+# Copy source
+COPY . .
+
+# Expose port and dev server port
+EXPOSE 5000 5173
+
+# Run in development mode
+CMD ["npm", "run", "dev"]
+
+# Stage 4: Runner (default production image)
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 # Set environment
@@ -55,24 +72,7 @@ EXPOSE 5000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
-    CMD node -e "require('http').get('http://localhost:5000/health', (r) => { process.exit(r.statusCode === 200 ? 0 : 1); })"
+    CMD node -e "require('http').get('http://127.0.0.1:' + (process.env.PORT || 5000) + '/health', (r) => { process.exit(r.statusCode === 200 ? 0 : 1); }).on('error', () => process.exit(1))"
 
 # Start application
 CMD ["node", "dist/index.js"]
-
-# Stage 4: Development
-FROM node:26-alpine AS development
-WORKDIR /app
-
-# Install dependencies
-COPY package.json package-lock.json ./
-RUN npm ci
-
-# Copy source
-COPY . .
-
-# Expose port and dev server port
-EXPOSE 5000 5173
-
-# Run in development mode
-CMD ["npm", "run", "dev"]
