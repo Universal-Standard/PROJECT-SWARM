@@ -36,11 +36,18 @@ workflows. Configure `CRON_SECRET` only when an external scheduler will call
 
 ## Scheduling
 
-Schedules are stored in PostgreSQL. Vercel uses the cron entry in
-`vercel.json`; other deployments may set the repository variable
-`CRON_BASE_URL` and repository secret `CRON_SECRET` to enable the optional
-`.github/workflows/cron-tick.yml` trigger. The endpoint is fail-closed when
-the secret is missing or invalid.
+Schedules are stored in PostgreSQL. The always-on Node server runs its own
+scheduler; do not add an external tick producer to the same database.
+
+Serverless deployments have no default cron configured, so deployment does
+not require a paid cron plan. To enable scheduling, configure `CRON_SECRET`
+and choose exactly one external trigger, such as an existing local system
+cron that calls the deployed endpoint with a Bearer header or the optional
+`.github/workflows/cron-tick.yml` workflow (configure `CRON_BASE_URL` and
+`CRON_SECRET` in GitHub). The endpoint fails closed if the secret is missing
+or invalid. A Vercel cron can be added explicitly only if its interval and
+cost comply with the selected plan. Scheduling precision depends on the
+chosen trigger. No configuration changes are needed for the always-on server.
 
 ## Verification
 

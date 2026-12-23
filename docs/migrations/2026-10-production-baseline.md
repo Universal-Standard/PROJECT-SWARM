@@ -18,7 +18,12 @@ repository SQLite/GitHub-Actions data plane is retired.
   per-process guard is not a distributed lock.
 - SQLite database-writing and SQLite-dependent GitHub workflows were removed.
 - Scheduling is represented by the authenticated `/api/cron/tick` endpoint,
-  Vercel Cron, and an optional GitHub Actions HTTP trigger.
+  and an optional GitHub Actions or other external HTTP trigger. No Vercel
+  cron is configured by default; this removes deployment dependence on a
+  provider's paid cron interval. Always-on Node hosts retain their scheduler.
+- Retired GitHub-only frontend deployment workflows were removed and their
+  Vite configuration now fails explicitly. The legacy setup surface must not
+  accept a bootstrap write token; revoke any previously published token.
 - Retired GitHub-only architecture documents were replaced with migration
   markers so old links do not silently describe an unsupported system.
 - CI formatting is scoped to maintained application source and configuration,

@@ -91,7 +91,7 @@ Add these secrets to your GitHub repository:
 | `VERCEL_ORG_ID` | From `.vercel/project.json` after `vercel link` |
 | `VERCEL_PROJECT_ID` | From `.vercel/project.json` after `vercel link` |
 
-The `.github/workflows/build-deploy-vercel.yml` workflow auto-deploys previews on PRs and production on `main`.
+The deployment workflow is manual opt-in only. Set repository variable `ENABLE_VERCEL_DEPLOYMENT=true` and configure existing credentials before dispatch. Do not assume paid quotas or features are available.
 
 ## Local Development
 

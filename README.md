@@ -63,9 +63,11 @@ and the [deployment documentation](./docs/deployment/) for details.
 
 ## Scheduling and runtime state
 
-Schedules and execution state live in PostgreSQL. Vercel uses the scheduler
-defined in `vercel.json`; other deployments can use the application cron
-endpoint with an authenticated external scheduler.
+Schedules and execution state live in PostgreSQL. The always-on Node server
+provides the built-in scheduler. Serverless deployments may opt in to the
+authenticated application cron endpoint using a single external scheduler.
+No provider-specific scheduled job is enabled by default. See the
+[setup guide](./docs/SETUP-GUIDE.md#scheduling).
 
 GitHub Actions is used for CI, security checks, artifacts, and optional
 operational triggers. It is not the application API or database, and runtime

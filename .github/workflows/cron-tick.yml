@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 # This workflow is an optional external trigger for deployments that do not
-# provide their own scheduler. Vercel deployments use the cron in vercel.json.
+# provide their own scheduler. Do not enable alongside another scheduler.
 # The application remains the source of truth for due-schedule evaluation.
 permissions:
   contents: read
