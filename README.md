@@ -80,7 +80,8 @@ design is documented as retired in
 ```bash
 npm run check          # TypeScript validation
 npm run lint           # ESLint
-npm test               # Unit and integration tests
+npm test               # Transitional baseline: unit and integration tests
+npm run test:release   # Full required release test gate (currently RED)
 npm run build          # Production frontend and server build
 npm run test:e2e       # Playwright; requires PostgreSQL and browsers
 ```

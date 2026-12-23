@@ -44,3 +44,27 @@ repository SQLite/GitHub-Actions data plane is retired.
 Historical SQLite data requires an explicit, reviewed export/import migration;
 this baseline does not fabricate a migration from a database file that is not
 present in the canonical repository.
+
+## Open production release acceptance blockers
+
+Recovery issue [#213](https://github.com/Universal-Standard/PROJECT-SWARM/issues/213)
+tracks the full release gate. The default baseline suite is a transitional
+integration gate; it is not a production-ready certification. Run
+`npm run test:release` to execute all unit/integration suites, followed by
+Playwright, security audit, type-check, lint and production build.
+
+Independent audit of the four previously excluded suites at commit
+`e3dde81ae5e95491ef7efde74aa79b2c1fbfca60` (local temporary Vitest config,
+no source changes) executed 106 tests: **65 passed, 41 failed**.
+
+| Suite | Result | Required remediation |
+| --- | --- | --- |
+| Webhooks | 35/35 passed | Re-enabled in default baseline gate. |
+| Workflow version | 15/42 passed | 27 failures (restore/compare/tag/stats/export and fixture/schema drift). Reconcile with [PR #143](https://github.com/Universal-Standard/PROJECT-SWARM/pull/143), validate actual persistence behavior. |
+| Workflow layout | 14/21 passed | 7 failures (async result treated as array and conflicting negative-grid expectations). Validate against the runtime contract and restore coverage. |
+| Cost tracker | 1/8 passed | 7 failures (test/mock fields diverge from persisted prompt/completion token and cost fields). Fix contract and ensure actual cost accounting is exercised. |
+
+These failures are **RED** release acceptance debt, not skipped-success checks.
+No release may be certified as production ready until the full gate passes and
+real infrastructure-dependent checks are verified. All original tests remain
+in the repository and runnable via the release config.
