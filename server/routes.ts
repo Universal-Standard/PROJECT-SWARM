@@ -21,6 +21,7 @@ import {
   revokeGitHubToken,
   getGitHubToken,
   isGitHubTokenExpired,
+  getGitHubCredential,
 } from "./auth/github-oauth";
 import { withGitHubAuth, type GitHubAuthRequest } from "./middleware/github-auth";
 import type { WorkflowNode, ChatMessage } from "./types/workflow";
@@ -147,20 +148,14 @@ export async function registerRoutes(app: Express) {
   app.get("/api/auth/github/status", isAuthenticated, async (req: any, res) => {
     try {
       const userId = getUserId(req);
-      const user = await storage.getUser(userId);
-
-      if (!user) {
-        return res.json({ connected: false });
-      }
-
-      const hasToken = !!user.githubAccessToken;
-      const isExpired = isGitHubTokenExpired(user);
-      const maskedToken = hasToken ? maskToken(getGitHubToken(user)) : null;
-
+      const credential = await getGitHubCredential(userId);
+      const connected = credential.status === "connected";
       res.json({
-        connected: hasToken && !isExpired,
-        expired: isExpired,
-        tokenPreview: maskedToken,
+        connected,
+        expired: credential.status === "expired",
+        retryable: credential.status === "unavailable",
+        tokenPreview:
+          credential.status === "connected" ? maskToken(getGitHubToken(credential.user)) : null,
       });
     } catch (error: any) {
       res.status(500).json({ error: getErrorMessage(error) });

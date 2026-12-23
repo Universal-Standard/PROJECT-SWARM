@@ -12,8 +12,7 @@ import {
   exchangeCodeForToken,
   storeGitHubTokens,
   revokeGitHubToken,
-  getGitHubToken,
-  isGitHubTokenExpired,
+  getGitHubCredential,
 } from "../../../server/auth/github-oauth";
 import {
   insertWorkflowSchema,
@@ -225,11 +224,11 @@ export function createStandaloneApp() {
 
   app.get("/api/auth/github/status", isAuthenticated, async (req: any, res) => {
     try {
-      const user = await storage.getUser(getUserId(req));
-      if (!user) return res.json({ connected: false });
+      const credential = await getGitHubCredential(getUserId(req));
       res.json({
-        connected: !!user.githubAccessToken && !isGitHubTokenExpired(user),
-        expired: isGitHubTokenExpired(user),
+        connected: credential.status === "connected",
+        expired: credential.status === "expired",
+        retryable: credential.status === "unavailable",
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });

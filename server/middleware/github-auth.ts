@@ -1,6 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import { getOctokitForUser, isGitHubTokenExpired } from "../auth/github-oauth";
-import { storage } from "../storage";
+import { getOctokitForUser, getGitHubCredential } from "../auth/github-oauth";
 import { logger } from "../lib/logger";
 
 export interface GitHubAuthRequest extends Request {
@@ -27,38 +26,25 @@ export async function withGitHubAuth(
     }
 
     const userId = req.user.claims.sub;
-    const user = await storage.getUser(userId);
-
-    if (!user) {
-      res.status(404).json({
-        error: "User not found",
+    const credential = await getGitHubCredential(userId);
+    if (credential.status === "unavailable") {
+      res.status(503).json({
+        error: "GitHub authentication unavailable",
+        message: "GitHub authentication is temporarily unavailable. Please try again.",
+        retryable: true,
       });
       return;
     }
-
-    // Check if user has GitHub token
-    if (!user.githubAccessToken) {
+    if (credential.status !== "connected") {
       res.status(403).json({
-        error: "GitHub not connected",
-        message: "Please connect your GitHub account first",
+        error: credential.status === "expired" ? "GitHub token expired" : "GitHub not connected",
+        message: "Please connect your GitHub account",
         requiresAuth: true,
       });
       return;
     }
 
-    // Check if token is expired
-    if (isGitHubTokenExpired(user)) {
-      res.status(403).json({
-        error: "GitHub token expired",
-        message: "Your GitHub token has expired. Please reconnect your account",
-        requiresAuth: true,
-      });
-      return;
-    }
-
-    // Get Octokit instance for the user
-    const octokit = getOctokitForUser(user);
-
+    const octokit = getOctokitForUser(credential.user);
     if (!octokit) {
       res.status(403).json({
         error: "GitHub authentication failed",
