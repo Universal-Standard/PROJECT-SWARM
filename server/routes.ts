@@ -21,7 +21,7 @@ import {
   revokeGitHubToken,
   getGitHubToken,
   isGitHubTokenExpired,
-  refreshGitHubToken,
+  getGitHubCredential,
 } from "./auth/github-oauth";
 import { withGitHubAuth, type GitHubAuthRequest } from "./middleware/github-auth";
 import type { WorkflowNode, ChatMessage } from "./types/workflow";
@@ -148,47 +148,14 @@ export async function registerRoutes(app: Express) {
   app.get("/api/auth/github/status", isAuthenticated, async (req: any, res) => {
     try {
       const userId = getUserId(req);
-      let user = await storage.getUser(userId);
-
-      if (!user) {
-        return res.json({ connected: false });
-      }
-
-      let hasToken = !!user.githubAccessToken;
-      let isExpired = isGitHubTokenExpired(user);
-
-      if (hasToken && isExpired) {
-        const refreshed = await refreshGitHubToken(user);
-        if (refreshed) {
-          await storeGitHubTokens(
-            userId,
-            refreshed.accessToken,
-            refreshed.refreshToken,
-            refreshed.expiresAt
-          );
-          const refreshedUser = await storage.getUser(userId);
-          if (refreshedUser) {
-            user = refreshedUser;
-            hasToken = !!user.githubAccessToken;
-            isExpired = isGitHubTokenExpired(user);
-          }
-        } else {
-          await revokeGitHubToken(userId);
-          const revokedUser = await storage.getUser(userId);
-          if (revokedUser) {
-            user = revokedUser;
-          }
-          hasToken = false;
-          isExpired = true;
-        }
-      }
-
-      const maskedToken = hasToken ? maskToken(getGitHubToken(user)) : null;
-
+      const credential = await getGitHubCredential(userId);
+      const connected = credential.status === "connected";
       res.json({
-        connected: hasToken && !isExpired,
-        expired: isExpired,
-        tokenPreview: maskedToken,
+        connected,
+        expired: credential.status === "expired",
+        retryable: credential.status === "unavailable",
+        tokenPreview:
+          credential.status === "connected" ? maskToken(getGitHubToken(credential.user)) : null,
       });
     } catch (error: any) {
       res.status(500).json({ error: getErrorMessage(error) });

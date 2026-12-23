@@ -57,11 +57,20 @@ import {
 } from "@shared/schema";
 import { eq, desc, and, or, inArray, gte, lte, sql } from "drizzle-orm";
 
+type GitHubCredentialPatch = Pick<User, "githubAccessToken" | "githubRefreshToken" | "githubTokenExpiry">;
+
 export interface IStorage {
   // Users (Replit Auth)
   getUser(id: string): Promise<User | undefined>;
   upsertUser(user: UpsertUser): Promise<User>;
   updateUser(id: string, user: Partial<InsertUser>): Promise<User | undefined>;
+  withGitHubCredentialLock<T>(
+    id: string,
+    operation: (
+      user: User | undefined,
+      update: (patch: GitHubCredentialPatch) => Promise<User | undefined>
+    ) => Promise<T>
+  ): Promise<T>;
   // Legacy user methods (for backward compatibility)
   createUser(user: InsertUser): Promise<User>;
   getUserById(id: string): Promise<User | undefined>;
@@ -230,6 +239,28 @@ export class DatabaseStorage implements IStorage {
       .where(eq(users.id, id))
       .returning();
     return updated;
+  }
+
+  // Serialize rotation and disconnect across all processes sharing the PostgreSQL data store.
+  // Normal user updates also acquire the same row lock before changing credentials.
+  async withGitHubCredentialLock<T>(
+    id: string,
+    operation: (
+      user: User | undefined,
+      update: (patch: GitHubCredentialPatch) => Promise<User | undefined>
+    ) => Promise<T>
+  ): Promise<T> {
+    return db.transaction(async (tx) => {
+      const [user] = await tx.select().from(users).where(eq(users.id, id)).for("update");
+      return operation(user, async (patch) => {
+        const [updated] = await tx
+          .update(users)
+          .set({ ...patch, updatedAt: new Date() })
+          .where(eq(users.id, id))
+          .returning();
+        return updated;
+      });
+    });
   }
 
   // Workflows
