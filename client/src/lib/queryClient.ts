@@ -39,7 +39,8 @@ const DEFAULT_STATUS_MESSAGES: Record<number, string> = {
   504: "The request timed out. Please try again.",
 };
 
-const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+// Do not retry 429 automatically: fixed backoff cannot honor provider Retry-After windows.
+const RETRYABLE_STATUS_CODES = new Set([408, 425, 500, 502, 503, 504]);
 const MAX_QUERY_RETRIES = 3;
 
 function normalizeValidationIssues(details: unknown): ValidationIssue[] | undefined {
@@ -51,13 +52,27 @@ function normalizeValidationIssues(details: unknown): ValidationIssue[] | undefi
     .filter((detail): detail is ValidationIssue => !!detail && typeof detail === "object")
     .map((detail) => ({
       field: typeof detail.field === "string" ? detail.field : undefined,
-      path: typeof detail.path === "string" ? detail.path : undefined,
+      path:
+        typeof detail.path === "string"
+          ? detail.path
+          : Array.isArray(detail.path)
+            ? detail.path.join(".")
+            : undefined,
       message: typeof detail.message === "string" ? detail.message : "Invalid value",
       code: typeof detail.code === "string" ? detail.code : undefined,
     }));
 }
 
 async function buildApiError(res: Response): Promise<ApiError> {
+  // Backend/provider exceptions may include sensitive implementation details.
+  // Never reflect 5xx response bodies or validation details to the user.
+  if (res.status >= 500) {
+    return new ApiError(
+      DEFAULT_STATUS_MESSAGES[res.status] || DEFAULT_STATUS_MESSAGES[500],
+      res.status
+    );
+  }
+
   const statusText = res.statusText || DEFAULT_STATUS_MESSAGES[res.status] || "Request failed";
   const contentType = res.headers.get("content-type") || "";
   let payload: ApiErrorPayload | undefined;

@@ -37,8 +37,9 @@ import { RouteErrorBoundary } from "@/components/ErrorBoundary";
 import NotFound from "@/pages/not-found";
 
 function PublicRouter() {
+  const [location] = useLocation();
   return (
-    <RouteErrorBoundary>
+    <RouteErrorBoundary key={location}>
       <Switch>
         <Route path="/" component={Landing} />
         <Route path="/features" component={Features} />
@@ -66,7 +67,7 @@ function AppRouter() {
   }
 
   return (
-    <RouteErrorBoundary>
+    <RouteErrorBoundary key={location}>
       <Switch>
         <Route path="/app/workflows" component={AppWorkflows} />
         <Route path="/app/executions" component={AppExecutions} />

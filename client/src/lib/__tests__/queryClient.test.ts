@@ -38,6 +38,49 @@ describe("queryClient apiRequest", () => {
     });
   });
 
+  it("does not reflect internal 5xx response content", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              error: "internal database connection information",
+              details: [{ field: "secret", message: "internal exception" }],
+            }),
+            { status: 500, headers: { "Content-Type": "application/json" } }
+          )
+        )
+        .mockResolvedValueOnce(new Response("internal upstream response", { status: 599 }))
+    );
+    for (const statusCode of [500, 599]) {
+      await expect(apiRequest("GET", "/api/workflows")).rejects.toMatchObject({
+        message: "Something went wrong on our side. Please try again.",
+        statusCode,
+        details: undefined,
+      });
+    }
+  });
+
+  it("normalizes array-valued validation paths from older adapters", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            details: [{ path: ["agents", 0, "name"], message: "Name is required" }],
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        )
+      )
+    );
+    await expect(apiRequest("GET", "/api/workflows")).rejects.toMatchObject({
+      message: "Name is required",
+      details: [{ path: "agents.0.name", message: "Name is required" }],
+    });
+  });
+
   it("does not retry failed requests at the request layer", async () => {
     const fetchMock = vi
       .fn()
@@ -84,6 +127,7 @@ describe("queryClient getQueryFn", () => {
 
     expect(retry(0, new ApiError("retry", 503))).toBe(true);
     expect(retry(0, new ApiError("no-retry", 401))).toBe(false);
+    expect(retry(0, new ApiError("rate limited", 429))).toBe(false);
     expect(retry(0, new TypeError("network failure"))).toBe(true);
     expect(retry(0, new Error("invalid json"))).toBe(false);
     expect(retry(3, new ApiError("retry", 503))).toBe(false);
