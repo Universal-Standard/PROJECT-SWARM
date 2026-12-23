@@ -51,7 +51,9 @@
     "proxy-addr": "^2.0.8",
     "source-map-js": "^1.2.2",
     "postcss-selector-parser": "^7.1.6",
-    "yaml": "^2.8.3"
+    "yaml": "^2.8.3",
+    "body-parser": "^1.20.9",
+    "cross-spawn": "^7.1.2"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.110.0",
@@ -129,10 +131,10 @@
     "tailwindcss-animate": "^1.0.7",
     "tw-animate-css": "^1.2.5",
     "vaul": "^1.1.2",
-    "vite": "^6.4.4",
+    "vite": "^6.4.6",
     "web-worker": "^1.5.0",
     "wouter": "^3.10.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.2",
     "zod": "^3.24.2",
     "zod-validation-error": "^5.0.0"
   },
@@ -172,7 +174,7 @@
     "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^16.5.0",
-    "happy-dom": "^20.10.6",
+    "happy-dom": "^21.0.4",
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",
     "msw": "^2.14.6",
