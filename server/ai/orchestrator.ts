@@ -6,6 +6,7 @@ import { versionManager } from "../lib/workflow-version";
 import { wsManager } from "../websocket";
 import { workflowValidator } from "../lib/workflow-validator";
 import { logger } from "../lib/logger";
+import { ExecutionAlreadyRunningError } from "@shared/errors";
 
 interface WorkflowNode {
   id: string;
@@ -22,26 +23,35 @@ interface WorkflowEdge {
 
 export class WorkflowOrchestrator {
   async executeWorkflow(workflowId: string, input: any): Promise<Execution> {
-    const workflow = await storage.getWorkflowById(workflowId);
-    if (!workflow) {
+    let workflow: Workflow;
+    let agents: Agent[];
+    let execution: Execution;
+
+    const foundWorkflow = await storage.getWorkflowById(workflowId);
+    if (!foundWorkflow) {
       throw new Error("Workflow not found");
     }
 
     // Validate workflow before execution
-    const validationResult = workflowValidator.validate(workflow);
+    const validationResult = workflowValidator.validate(foundWorkflow);
     if (!validationResult.valid) {
       const errorMessages = validationResult.errors.map((e) => e.message).join("; ");
       throw new Error(`Workflow validation failed: ${errorMessages}`);
     }
 
-    const agents = await storage.getAgentsByWorkflowId(workflowId);
+    workflow = foundWorkflow;
+    agents = await storage.getAgentsByWorkflowId(workflowId);
 
-    const execution = await storage.createExecution({
+    const createdExecution = await storage.createExecutionIfNotRunning({
       workflowId,
       userId: workflow.userId,
       status: "running",
       input,
     });
+    if (!createdExecution) {
+      throw new ExecutionAlreadyRunningError(workflowId);
+    }
+    execution = createdExecution;
 
     try {
       // Emit execution started event
@@ -226,54 +236,102 @@ export class WorkflowOrchestrator {
       const lastNodeId = executionOrder[executionOrder.length - 1];
       const finalResult = nodeResults.get(lastNodeId);
 
-      const duration = Date.now() - new Date(execution.startedAt).getTime();
-      const completedExecution = await storage.updateExecution(execution.id, {
-        status: "completed",
-        output: { result: finalResult?.content || "" },
-      });
+      const completedAt = new Date();
+      const duration = Math.max(0, completedAt.getTime() - new Date(execution.startedAt).getTime());
+      const completedExecution = await storage.updateExecutionStatusIfCurrent(
+        execution.id,
+        ["running"],
+        {
+          status: "completed",
+          output: { result: finalResult?.content || "" },
+          completedAt,
+          duration,
+        }
+      );
 
-      // Update version statistics
-      try {
-        await versionManager.updateVersionStats(workflowId, true, duration);
-      } catch (versionError: any) {
-        logger.error("Error updating version stats", versionError);
+      if (!completedExecution) {
+        const latestExecution = await storage.getExecutionById(execution.id);
+        if (latestExecution && this.isTerminal(latestExecution)) return latestExecution;
+        throw new Error(
+          `Execution ${execution.id} state changed before completion could be persisted`
+        );
       }
 
-      await this.logExecution(execution.id, "info", "Workflow execution completed");
-
-      // Emit execution completed event
-      wsManager.emitExecutionCompleted(execution.id, { result: finalResult?.content || "" });
-
-      return completedExecution!;
-    } catch (error: any) {
-      const errorMessage = error.message || "Unknown error occurred";
+      // Only the winner of the transition records terminal statistics and events.
+      await this.recordTerminal(
+        execution.id,
+        workflowId,
+        true,
+        duration,
+        finalResult?.content || ""
+      );
+      return completedExecution;
+    } catch (error: unknown) {
+      const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
       try {
-        const duration = Date.now() - new Date(execution.startedAt).getTime();
-        await storage.updateExecution(execution.id, {
-          status: "error",
-          error: errorMessage,
-        });
-
-        // Update version statistics with failure
-        try {
-          await versionManager.updateVersionStats(workflowId, false, duration);
-        } catch (versionError: any) {
-          logger.error("Error updating version stats", versionError);
-        }
-
-        await this.logExecution(
+        const completedAt = new Date();
+        const duration = Math.max(
+          0,
+          completedAt.getTime() - new Date(execution.startedAt).getTime()
+        );
+        const failedExecution = await storage.updateExecutionStatusIfCurrent(
           execution.id,
-          "error",
-          `Workflow execution failed: ${errorMessage}`
+          ["running"],
+          {
+            status: "error",
+            error: errorMessage,
+            completedAt,
+            duration,
+          }
         );
 
-        // Emit execution failed event
-        wsManager.emitExecutionFailed(execution.id, errorMessage);
-      } catch (updateError: any) {
+        if (!failedExecution) {
+          const latestExecution = await storage.getExecutionById(execution.id);
+          if (latestExecution && this.isTerminal(latestExecution)) return latestExecution;
+        } else {
+          await this.recordTerminal(execution.id, workflowId, false, duration, errorMessage);
+        }
+      } catch (updateError: unknown) {
         logger.error("Failed to update execution with error status", updateError);
       }
 
       throw error;
+    }
+  }
+
+  private isTerminal(execution: Execution): boolean {
+    return execution.status === "completed" || execution.status === "error";
+  }
+
+  private async recordTerminal(
+    executionId: string,
+    workflowId: string,
+    success: boolean,
+    duration: number,
+    message: string
+  ): Promise<void> {
+    // Observability failures must not rewrite a persisted terminal execution.
+    try {
+      await versionManager.updateVersionStats(workflowId, success, duration);
+    } catch (error: unknown) {
+      logger.error("Error updating version stats", error);
+    }
+
+    try {
+      await this.logExecution(
+        executionId,
+        success ? "info" : "error",
+        success ? "Workflow execution completed" : `Workflow execution failed: ${message}`
+      );
+    } catch (error: unknown) {
+      logger.error("Error writing terminal execution log", error);
+    }
+
+    try {
+      if (success) wsManager.emitExecutionCompleted(executionId, { result: message });
+      else wsManager.emitExecutionFailed(executionId, message);
+    } catch (error: unknown) {
+      logger.error("Error emitting terminal execution event", error);
     }
   }
 
