@@ -1,6 +1,3 @@
-// Unit tests for workflow layout algorithms
-// Note: This project may not have Jest configured. These are example tests.
-
 import {
   applyLayout,
   snapToGrid,
@@ -40,8 +37,8 @@ describe("workflow-layout", () => {
       { id: "e2-3", source: "2", target: "3" },
     ];
 
-    it("should apply hierarchical layout", () => {
-      const result = applyLayout(mockNodes, mockEdges, { algorithm: "hierarchical" });
+    it("should apply hierarchical layout", async () => {
+      const result = await applyLayout(mockNodes, mockEdges, { algorithm: "hierarchical" });
 
       // Check that all nodes have positions
       expect(
@@ -53,8 +50,8 @@ describe("workflow-layout", () => {
       expect(result[1].position.y).toBeLessThan(result[2].position.y);
     });
 
-    it("should apply force-directed layout", () => {
-      const result = applyLayout(mockNodes, mockEdges, { algorithm: "force" });
+    it("should apply force-directed layout", async () => {
+      const result = await applyLayout(mockNodes, mockEdges, { algorithm: "force" });
 
       // Check that all nodes have positions
       expect(
@@ -65,8 +62,39 @@ describe("workflow-layout", () => {
       expect(result.every((node) => node.position.x >= 0 && node.position.y >= 0)).toBe(true);
     });
 
-    it("should apply grid layout", () => {
-      const result = applyLayout(mockNodes, mockEdges, { algorithm: "grid" });
+    it("honors all four layout directions", async () => {
+      for (const direction of ["TB", "BT", "LR", "RL"] as const) {
+        const result = await applyLayout(mockNodes, mockEdges, {
+          algorithm: "hierarchical",
+          direction,
+        });
+        const axis = direction === "TB" || direction === "BT" ? "y" : "x";
+        const sign = direction === "TB" || direction === "LR" ? 1 : -1;
+        expect((result[1].position[axis] - result[0].position[axis]) * sign).toBeGreaterThan(0);
+      }
+    });
+
+    it("separates coincident nodes without mutating the original workflow", async () => {
+      const before = JSON.stringify(mockNodes);
+      const result = await applyLayout(mockNodes, mockEdges, { algorithm: "force" });
+      expect(JSON.stringify(mockNodes)).toBe(before);
+      expect(new Set(result.map((node) => JSON.stringify(node.position))).size).toBe(
+        mockNodes.length
+      );
+      expect(
+        result.every((node) => Number.isFinite(node.position.x) && Number.isFinite(node.position.y))
+      ).toBe(true);
+    });
+
+    it("rejects invalid spacing and grid sizes", async () => {
+      await expect(
+        applyLayout(mockNodes, mockEdges, { algorithm: "force", spacing: 0 })
+      ).rejects.toThrow(RangeError);
+      expect(() => snapToGrid({ x: 1, y: 1 }, 0)).toThrow(RangeError);
+    });
+
+    it("should apply grid layout", async () => {
+      const result = await applyLayout(mockNodes, mockEdges, { algorithm: "grid" });
 
       // Check that all nodes have positions
       expect(
@@ -78,18 +106,18 @@ describe("workflow-layout", () => {
       expect(spacing).toBeGreaterThan(0);
     });
 
-    it("should handle empty nodes array", () => {
-      const result = applyLayout([], [], { algorithm: "hierarchical" });
+    it("should handle empty nodes array", async () => {
+      const result = await applyLayout([], [], { algorithm: "hierarchical" });
       expect(result).toEqual([]);
     });
 
-    it("should handle disconnected nodes", () => {
+    it("should handle disconnected nodes", async () => {
       const disconnectedNodes: Node[] = [
         { id: "1", type: "agent", position: { x: 0, y: 0 }, data: { label: "Node 1" } },
         { id: "2", type: "agent", position: { x: 0, y: 0 }, data: { label: "Node 2" } },
       ];
 
-      const result = applyLayout(disconnectedNodes, [], { algorithm: "hierarchical" });
+      const result = await applyLayout(disconnectedNodes, [], { algorithm: "hierarchical" });
 
       // Both should have positions
       expect(
@@ -98,7 +126,7 @@ describe("workflow-layout", () => {
     });
 
     it("should handle negative coordinates", () => {
-      expect(snapToGrid({ x: -12, y: -18 }, 20)).toEqual({ x: 0, y: 0 });
+      expect(snapToGrid({ x: -12, y: -18 }, 20)).toEqual({ x: -20, y: -20 });
     });
   });
 

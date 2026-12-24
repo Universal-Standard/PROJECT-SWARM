@@ -18,8 +18,6 @@ export default defineConfig({
       // Transitional baseline only. The full release gate re-enables these suites;
       // tracked as RED acceptance debt in issue #213 and the migration record.
       "server/lib/__tests__/workflow-version.test.ts",
-      "server/lib/__tests__/cost-tracker.test.ts",
-      "client/src/lib/__tests__/workflow-layout.test.ts",
     ],
     coverage: {
       provider: "v8",

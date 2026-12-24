@@ -317,7 +317,7 @@ export const executionCosts = pgTable(
     promptTokens: integer("prompt_tokens").default(0).notNull(),
     completionTokens: integer("completion_tokens").default(0).notNull(),
     totalTokens: integer("total_tokens").default(0).notNull(),
-    costUsd: integer("cost_usd").default(0).notNull(), // Cost in micro-cents (1/1000000 of dollar)
+    costUsd: integer("cost_usd").default(0).notNull(), // Legacy stored estimate in USD cents (not actual provider billing)
     timestamp: timestamp("timestamp").defaultNow().notNull(),
   },
   (table) => [index("idx_execution_costs").on(table.executionId, table.timestamp.desc())]

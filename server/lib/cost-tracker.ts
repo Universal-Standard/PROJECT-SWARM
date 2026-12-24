@@ -8,7 +8,7 @@ import {
   type ExecutionCost,
   type ProviderPricing,
 } from "@shared/schema";
-import { eq, and, gte, lte, sql, desc } from "drizzle-orm";
+import { eq, and, gte, lte } from "drizzle-orm";
 import { logger } from "./logger";
 
 interface TokenUsage {
@@ -124,6 +124,12 @@ export class CostTracker {
     model: string,
     tokenUsage: TokenUsage
   ): Promise<ExecutionCost> {
+    for (const count of [tokenUsage.inputTokens, tokenUsage.outputTokens, tokenUsage.totalTokens]) {
+      if (!Number.isSafeInteger(count) || count < 0 || count > 2_147_483_647) {
+        throw new RangeError("Token usage must contain non-negative 32-bit integers");
+      }
+    }
+
     // Get pricing for provider and model
     const pricing = await db.query.providerPricing.findFirst({
       where: and(eq(providerPricing.provider, provider), eq(providerPricing.model, model)),
@@ -135,6 +141,14 @@ export class CostTracker {
       const inputCost = (tokenUsage.inputTokens / 1_000_000) * pricing.inputTokenPrice;
       const outputCost = (tokenUsage.outputTokens / 1_000_000) * pricing.outputTokenPrice;
       costUsd = Math.round(inputCost + outputCost);
+      if (!Number.isSafeInteger(costUsd) || costUsd < 0 || costUsd > 2_147_483_647) {
+        throw new RangeError("Calculated cost is outside the supported range");
+      }
+    } else {
+      logger.warn("Provider pricing unavailable; recorded cost is an unpriced estimate", {
+        provider,
+        model,
+      });
     }
 
     // Store cost record
@@ -152,6 +166,7 @@ export class CostTracker {
       })
       .returning();
 
+    if (!cost) throw new Error("Cost insert did not return a record");
     return cost;
   }
 
@@ -169,7 +184,7 @@ export class CostTracker {
       })
       .from(executionCosts)
       .innerJoin(executions, eq(executionCosts.executionId, executions.id))
-      .innerJoin(agents, eq(executionCosts.agentId, agents.id))
+      .leftJoin(agents, eq(executionCosts.agentId, agents.id))
       .innerJoin(workflows, eq(executions.workflowId, workflows.id))
       .where(
         and(
@@ -209,9 +224,9 @@ export class CostTracker {
     // Breakdown by agent
     const agentCosts = new Map<string, { name: string; cost: number }>();
     costs.forEach((record) => {
-      const agentId = record.agent.id;
+      const agentId = record.agent?.id ?? record.cost.agentId ?? "deleted";
       if (!agentCosts.has(agentId)) {
-        agentCosts.set(agentId, { name: record.agent.name, cost: 0 });
+        agentCosts.set(agentId, { name: record.agent?.name ?? "Deleted agent", cost: 0 });
       }
       const agent = agentCosts.get(agentId)!;
       agent.cost += record.cost.costUsd || 0;
@@ -357,7 +372,7 @@ export class CostTracker {
     // Group by workflow
     const workflowStats = new Map<
       string,
-      { name: string; totalCost: number; executionCount: number }
+      { name: string; totalCost: number; executionIds: Set<string> }
     >();
     costs.forEach((record) => {
       const wfId = record.execution.workflowId;
@@ -365,12 +380,12 @@ export class CostTracker {
         workflowStats.set(wfId, {
           name: record.workflowName ?? "Unknown",
           totalCost: 0,
-          executionCount: 0,
+          executionIds: new Set(),
         });
       }
       const stats = workflowStats.get(wfId)!;
       stats.totalCost += record.cost.costUsd || 0;
-      stats.executionCount++;
+      stats.executionIds.add(record.execution.id);
     });
 
     return Array.from(workflowStats.entries())
@@ -378,7 +393,7 @@ export class CostTracker {
         workflowId,
         workflowName: stats.name,
         totalCost: stats.totalCost,
-        executionCount: stats.executionCount,
+        executionCount: stats.executionIds.size,
       }))
       .sort((a, b) => b.totalCost - a.totalCost)
       .slice(0, limit);
@@ -396,7 +411,7 @@ export class CostTracker {
       })
       .from(executionCosts)
       .innerJoin(executions, eq(executionCosts.executionId, executions.id))
-      .innerJoin(agents, eq(executionCosts.agentId, agents.id))
+      .leftJoin(agents, eq(executionCosts.agentId, agents.id))
       .where(
         and(
           eq(executions.userId, userId),
@@ -416,14 +431,14 @@ export class CostTracker {
       "Prompt Tokens",
       "Completion Tokens",
       "Total Tokens",
-      "Cost (micro-cents)",
+      "Estimated cost (USD cents)",
     ];
 
     const rows = costs.map((record) => [
       record.cost.timestamp.toISOString(),
       record.execution.id,
       record.execution.workflowId,
-      record.agent.name,
+      record.agent?.name ?? "Deleted agent",
       record.cost.provider,
       record.cost.model,
       record.cost.promptTokens,
@@ -432,10 +447,13 @@ export class CostTracker {
       record.cost.costUsd,
     ]);
 
-    const csv = [
-      headers.join(","),
-      ...rows.map((row) => row.map((cell) => `"${cell}"`).join(",")),
-    ].join("\n");
+    const escapeCell = (cell: string | number) => {
+      const value = String(cell);
+      // Neutralize spreadsheet formulas only for text cells, including leading whitespace.
+      const safe = typeof cell === "string" && /^[\s]*[=+@-]/.test(value) ? "'" + value : value;
+      return '"' + safe.replace(/"/g, '""') + '"';
+    };
+    const csv = [headers.join(","), ...rows.map((row) => row.map(escapeCell).join(","))].join("\n");
 
     return csv;
   }
