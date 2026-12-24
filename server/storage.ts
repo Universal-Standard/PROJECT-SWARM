@@ -55,7 +55,7 @@ import {
   tags,
   workflowTags,
 } from "@shared/schema";
-import { eq, desc, and, or, inArray, gte, lte, sql } from "drizzle-orm";
+import { eq, desc, and, or, inArray, gte, lte, sql, ne } from "drizzle-orm";
 
 export interface IStorage {
   // Users (Replit Auth)
@@ -89,7 +89,7 @@ export interface IStorage {
   updateExecutionStatusIfCurrent(
     id: string,
     expectedCurrentStatuses: string[],
-    execution: Partial<InsertExecution>
+    execution: Partial<InsertExecution> & Pick<Partial<Execution>, "completedAt" | "duration">
   ): Promise<Execution | undefined>;
   updateExecution(id: string, execution: Partial<InsertExecution>): Promise<Execution | undefined>;
   deleteExecution(id: string): Promise<void>;
@@ -350,7 +350,7 @@ export class DatabaseStorage implements IStorage {
   async updateExecutionStatusIfCurrent(
     id: string,
     expectedCurrentStatuses: string[],
-    execution: Partial<InsertExecution>
+    execution: Partial<InsertExecution> & Pick<Partial<Execution>, "completedAt" | "duration">
   ): Promise<Execution | undefined> {
     if (expectedCurrentStatuses.length === 0) {
       return undefined;
@@ -377,13 +377,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async deleteExecution(id: string): Promise<void> {
-    await db.delete(executions).where(eq(executions.id, id));
+    await db.delete(executions).where(and(eq(executions.id, id), ne(executions.status, "running")));
   }
 
   async deleteExecutionsByUserId(userId: string): Promise<number> {
     const result = await db
       .delete(executions)
-      .where(eq(executions.userId, userId))
+      .where(and(eq(executions.userId, userId), ne(executions.status, "running")))
       .returning({ id: executions.id });
     return result.length;
   }

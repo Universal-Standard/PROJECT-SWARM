@@ -25,7 +25,7 @@ import {
 import { withGitHubAuth, type GitHubAuthRequest } from "./middleware/github-auth";
 import type { WorkflowNode, ChatMessage } from "./types/workflow";
 import { encrypt, decrypt, maskToken } from "./auth/encryption";
-import { WorkflowValidationError } from "@shared/errors";
+import { ExecutionAlreadyRunningError, WorkflowValidationError } from "@shared/errors";
 import { getErrorMessage } from "./types/auth";
 import { executionRateLimiter } from "./middleware/rate-limiter";
 
@@ -524,6 +524,9 @@ export async function registerRoutes(app: Express) {
       const execution = await orchestrator.executeWorkflow(workflowId, input);
       res.json(execution);
     } catch (error: any) {
+      if (error instanceof ExecutionAlreadyRunningError) {
+        return res.status(409).json({ error: error.message });
+      }
       if (error.name === "ZodError") {
         return res.status(400).json({ error: "Invalid input", details: error.issues });
       }
@@ -542,14 +545,13 @@ export async function registerRoutes(app: Express) {
       }
 
       const workflow = await storage.getWorkflowById(execution.workflowId);
-      if (!workflow || workflow.userId !== userId) {
+      if (!workflow || workflow.userId !== userId || execution.userId !== userId) {
         return res.status(403).json({ error: "Forbidden" });
       }
 
       // Validate the update data with Zod schema
       const updateExecutionSchema = z
         .object({
-          status: z.enum(["pending", "running", "completed", "error"]).optional(),
           output: z.record(z.string(), z.any()).optional(),
           error: z.string().optional(),
         })
@@ -561,9 +563,15 @@ export async function registerRoutes(app: Express) {
         return res.status(400).json({ error: "No valid fields to update" });
       }
 
-      const updatedExecution = await storage.updateExecution(req.params.id, validated);
+      // Only the orchestrator may transition execution status. Active rows are immutable
+      // to clients so they cannot bypass the workflow's single-running-execution guard.
+      const updatedExecution = await storage.updateExecutionStatusIfCurrent(
+        req.params.id,
+        ["completed", "error"],
+        validated
+      );
       if (!updatedExecution) {
-        return res.status(404).json({ error: "Execution not found" });
+        return res.status(409).json({ error: "Execution is not in a terminal state" });
       }
       res.json(updatedExecution);
     } catch (error: any) {
@@ -765,7 +773,7 @@ export async function registerRoutes(app: Express) {
     try {
       const userId = getUserId(req);
       const deleted = await storage.deleteExecutionsByUserId(userId);
-      res.json({ success: true, deleted });
+      res.json({ success: true, deleted, activeExecutionsRetained: true });
     } catch (error: any) {
       res.status(500).json({ error: getErrorMessage(error) });
     }

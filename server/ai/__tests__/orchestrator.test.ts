@@ -121,6 +121,7 @@ vi.mock("../../lib/logger", () => ({
 }));
 
 import { WorkflowOrchestrator } from "../orchestrator";
+import { ExecutionAlreadyRunningError } from "@shared/errors";
 
 function createExecution(): TestExecution {
   return {
@@ -204,7 +205,7 @@ async function waitForCondition(predicate: () => boolean): Promise<void> {
 
 describe("WorkflowOrchestrator", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
 
     storageMock.getWorkflowById.mockResolvedValue(createWorkflow());
     storageMock.getExecutionById.mockResolvedValue(createExecution());
@@ -262,6 +263,8 @@ describe("WorkflowOrchestrator", () => {
       expect.objectContaining({
         status: "completed",
         output: { result: "third" },
+        completedAt: expect.any(Date),
+        duration: expect.any(Number),
       })
     );
 
@@ -298,6 +301,8 @@ describe("WorkflowOrchestrator", () => {
       expect.objectContaining({
         status: "error",
         error: "provider timeout",
+        completedAt: expect.any(Date),
+        duration: expect.any(Number),
       })
     );
     expect(versionManagerMock.updateVersionStats).toHaveBeenCalledWith(
@@ -364,6 +369,9 @@ describe("WorkflowOrchestrator", () => {
     await expect(orchestrator.executeWorkflow("wf-1", { prompt: "start" })).rejects.toThrow(
       "Workflow wf-1 is already running"
     );
+    await expect(orchestrator.executeWorkflow("wf-1", { prompt: "start" })).rejects.toBeInstanceOf(
+      ExecutionAlreadyRunningError
+    );
     expect(storageMock.createExecutionIfNotRunning).toHaveBeenCalled();
     expect(storageMock.createExecution).not.toHaveBeenCalled();
     expect(aiExecutorMock.executeAgent).not.toHaveBeenCalled();
@@ -385,5 +393,46 @@ describe("WorkflowOrchestrator", () => {
 
     expect(result.status).toBe("completed");
     expect(result.output).toEqual({ result: "already-finished" });
+    expect(storageMock.updateExecutionStatusIfCurrent).toHaveBeenCalledTimes(1);
+    expect(versionManagerMock.updateVersionStats).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionCompleted).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionFailed).not.toHaveBeenCalled();
+  });
+
+  it("does not emit failure or increment statistics if another terminal transition wins", async () => {
+    aiExecutorMock.executeAgent.mockReset().mockRejectedValue(new Error("invalid credentials"));
+    storageMock.updateExecutionStatusIfCurrent.mockResolvedValue(undefined);
+    storageMock.getExecutionById.mockResolvedValue({
+      ...createExecution(),
+      status: "completed",
+      output: { result: "winner" },
+    });
+
+    const result = await new WorkflowOrchestrator().executeWorkflow("wf-1", "start");
+    expect(result.output).toEqual({ result: "winner" });
+    expect(versionManagerMock.updateVersionStats).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionFailed).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionCompleted).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a pending row as terminal after a lost transition", async () => {
+    storageMock.updateExecutionStatusIfCurrent.mockResolvedValue(undefined);
+    storageMock.getExecutionById.mockResolvedValue({ ...createExecution(), status: "pending" });
+    await expect(new WorkflowOrchestrator().executeWorkflow("wf-1", "start")).rejects.toThrow(
+      "state changed before completion could be persisted"
+    );
+    expect(versionManagerMock.updateVersionStats).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionFailed).not.toHaveBeenCalled();
+    expect(wsManagerMock.emitExecutionCompleted).not.toHaveBeenCalled();
+  });
+
+  it("returns persisted completion even when the terminal event fails", async () => {
+    wsManagerMock.emitExecutionCompleted.mockImplementation(() => {
+      throw new Error("socket down");
+    });
+    const result = await new WorkflowOrchestrator().executeWorkflow("wf-1", "start");
+    expect(result.status).toBe("completed");
+    expect(storageMock.updateExecutionStatusIfCurrent).toHaveBeenCalledTimes(1);
+    expect(wsManagerMock.emitExecutionFailed).not.toHaveBeenCalled();
   });
 });

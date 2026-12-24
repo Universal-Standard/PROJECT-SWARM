@@ -21,6 +21,7 @@ import {
   insertExecutionSchema,
 } from "../../../shared/schema";
 import { z } from "zod/v4";
+import { ExecutionAlreadyRunningError } from "../../../shared/errors";
 import type { Request, Response, NextFunction } from "express";
 import type { WorkflowNode } from "../../../server/types/workflow";
 
@@ -434,6 +435,8 @@ export function createStandaloneApp() {
       const execution = await orchestrator.executeWorkflow(workflowId, input);
       res.json(execution);
     } catch (err: any) {
+      if (err instanceof ExecutionAlreadyRunningError)
+        return res.status(409).json({ error: err.message });
       if (err.name === "ZodError")
         return res.status(400).json({ error: "Invalid input", details: err.issues });
       res.status(500).json({ error: err.message });
