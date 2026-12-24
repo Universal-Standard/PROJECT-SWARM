@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { WorkflowVersionManager } from "../workflow-version";
+import { WorkflowVersionManager, WorkflowVersionNotFoundError } from "../workflow-version";
 
 // Mock dependencies
 vi.mock("../../db", () => ({
   db: {
+    transaction: vi.fn(),
     insert: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
@@ -61,10 +62,45 @@ describe("WorkflowVersionManager", () => {
     },
   ];
 
-  beforeEach(() => {
+  const execute = vi.fn();
+  beforeEach(async () => {
     versionManager = new WorkflowVersionManager();
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    const { db } = await import("../../db");
+    // Execute transaction bodies with the same mocked query/write methods.
+    execute.mockResolvedValue({ rows: [{ id: mockWorkflowId }] });
+    vi.mocked(db.transaction).mockImplementation(async (callback) =>
+      callback({ ...db, execute } as never)
+    );
+    vi.mocked(db.query.workflowVersions.findMany).mockResolvedValue([]);
+    vi.mocked(db.update).mockReturnValue({
+      set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) }),
+    } as any);
   });
+
+  function mockStatsRow(version?: {
+    id: string;
+    executionCount: number | null;
+    successCount: number | null;
+    successRate: number | null;
+    avgDuration: number | null;
+  }) {
+    execute.mockResolvedValueOnce({
+      rows: version
+        ? [
+            {
+              id: version.id,
+              execution_count: version.executionCount,
+              success_count: version.successCount,
+              success_rate: version.successRate,
+              avg_duration: version.avgDuration,
+              total_duration:
+                Number(version.avgDuration ?? 0) * Number(version.executionCount ?? 0),
+            },
+          ]
+        : [],
+    });
+  }
 
   describe("createVersion", () => {
     it("should create first version with version number 1", async () => {
@@ -85,8 +121,8 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         commitMessage: "Version 1",
-        createdBy: mockUserId,
-        workflowData: {
+        userId: mockUserId,
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -102,16 +138,16 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([mockCreatedVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...mockCreatedVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
 
       expect(result.version).toBe(1);
       expect(result.workflowId).toBe(mockWorkflowId);
-      expect(result.createdBy).toBe(mockUserId);
+      expect(result.userId).toBe(mockUserId);
       expect(result.commitMessage).toBe("Version 1");
       expect(result.parentVersionId).toBeNull();
     });
@@ -135,15 +171,15 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 6,
         commitMessage: "Version 6",
-        createdBy: mockUserId,
+        userId: mockUserId,
         parentVersionId: existingVersion.id,
         createdAt: new Date(),
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
@@ -165,14 +201,14 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         commitMessage: customMessage,
-        createdBy: mockUserId,
+        userId: mockUserId,
         createdAt: new Date(),
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId, customMessage);
@@ -191,7 +227,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -202,15 +238,15 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
 
-      expect(result.workflowData).toBeDefined();
-      const data = result.workflowData as any;
+      expect(result.data).toBeDefined();
+      const data = result.data as any;
       expect(data.nodes).toEqual(mockWorkflow.nodes);
       expect(data.edges).toEqual(mockWorkflow.edges);
       expect(data.agents).toHaveLength(1);
@@ -238,7 +274,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: [],
@@ -249,14 +285,14 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
 
-      const data = result.workflowData as any;
+      const data = result.data as any;
       expect(data.agents).toEqual([]);
     });
   });
@@ -266,9 +302,24 @@ describe("WorkflowVersionManager", () => {
       const { db } = await import("../../db");
 
       const mockVersions = [
-        { id: "ver_3", workflowId: mockWorkflowId, version: 3, createdAt: new Date() },
-        { id: "ver_2", workflowId: mockWorkflowId, version: 2, createdAt: new Date() },
-        { id: "ver_1", workflowId: mockWorkflowId, version: 1, createdAt: new Date() },
+        {
+          id: "ver_3",
+          workflowId: mockWorkflowId,
+          version: 3,
+          createdAt: new Date(),
+        },
+        {
+          id: "ver_2",
+          workflowId: mockWorkflowId,
+          version: 2,
+          createdAt: new Date(),
+        },
+        {
+          id: "ver_1",
+          workflowId: mockWorkflowId,
+          version: 1,
+          createdAt: new Date(),
+        },
       ];
 
       vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce(mockVersions as any);
@@ -301,7 +352,7 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         commitMessage: "Version 1",
-        workflowData: {},
+        data: {},
         createdAt: new Date(),
       };
 
@@ -325,6 +376,24 @@ describe("WorkflowVersionManager", () => {
     });
   });
 
+  describe("getScopedVersion", () => {
+    it("returns a snapshot inside the authorized workflow", async () => {
+      const { db } = await import("../../db");
+      const version = { id: mockVersionId1, workflowId: mockWorkflowId } as any;
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(version);
+      expect(await versionManager.getScopedVersion(mockWorkflowId, mockVersionId1)).toBe(version);
+    });
+
+    it("does not expose a snapshot from another workflow", async () => {
+      const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce({
+        id: mockVersionId1,
+        workflowId: "foreign_workflow",
+      } as any);
+      expect(await versionManager.getScopedVersion(mockWorkflowId, mockVersionId1)).toBeUndefined();
+    });
+  });
+
   describe("restoreVersion", () => {
     it("should restore workflow to a specific version", async () => {
       const { db } = await import("../../db");
@@ -333,7 +402,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 2,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -380,9 +449,9 @@ describe("WorkflowVersionManager", () => {
           values: vi.fn().mockResolvedValue(undefined),
         } as any)
         .mockReturnValueOnce({
-          values: vi.fn().mockReturnValue({
-            returning: vi.fn().mockResolvedValue([newVersion]),
-          }),
+          values: vi.fn((submitted) => ({
+            returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+          })),
         } as any);
 
       await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
@@ -398,7 +467,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -451,7 +520,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: [],
@@ -497,7 +566,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 5,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -540,9 +609,9 @@ describe("WorkflowVersionManager", () => {
           values: vi.fn().mockResolvedValue(undefined),
         } as any)
         .mockReturnValueOnce({
-          values: vi.fn().mockReturnValue({
-            returning: vi.fn().mockResolvedValue([restorationVersion]),
-          }),
+          values: vi.fn((submitted) => ({
+            returning: vi.fn().mockResolvedValue([{ ...restorationVersion, ...submitted }]),
+          })),
         } as any);
 
       await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
@@ -568,7 +637,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: "different_wf",
         version: 1,
-        workflowData: {},
+        data: {},
         createdAt: new Date(),
       };
 
@@ -588,7 +657,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: [
             { id: "node_1", type: "start" },
             { id: "node_2", type: "agent" },
@@ -603,7 +672,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId2,
         workflowId: mockWorkflowId,
         version: 2,
-        workflowData: {
+        data: {
           nodes: [
             { id: "node_1", type: "start" },
             { id: "node_2", type: "agent" },
@@ -625,7 +694,11 @@ describe("WorkflowVersionManager", () => {
         .mockResolvedValueOnce(version1 as any)
         .mockResolvedValueOnce(version2 as any);
 
-      const result = await versionManager.compareVersions(mockVersionId1, mockVersionId2);
+      const result = await versionManager.compareVersions(
+        mockWorkflowId,
+        mockVersionId1,
+        mockVersionId2
+      );
 
       expect(result.version1.id).toBe(mockVersionId1);
       expect(result.version2.id).toBe(mockVersionId2);
@@ -644,7 +717,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: [
             { id: "node_1", type: "start" },
             { id: "node_2", type: "agent" },
@@ -666,7 +739,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId2,
         workflowId: mockWorkflowId,
         version: 2,
-        workflowData: {
+        data: {
           nodes: [{ id: "node_1", type: "start" }],
           edges: [],
           agents: [{ id: "agent_1", name: "Agent 1" }],
@@ -678,7 +751,11 @@ describe("WorkflowVersionManager", () => {
         .mockResolvedValueOnce(version1 as any)
         .mockResolvedValueOnce(version2 as any);
 
-      const result = await versionManager.compareVersions(mockVersionId1, mockVersionId2);
+      const result = await versionManager.compareVersions(
+        mockWorkflowId,
+        mockVersionId1,
+        mockVersionId2
+      );
 
       expect(result.diff.nodesRemoved).toBe(2); // node_2, node_3 removed
       expect(result.diff.edgesRemoved).toBe(2); // edge_1, edge_2 removed
@@ -692,7 +769,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: [{ id: "node_1", type: "start", data: { x: 0 } }],
           edges: [],
           agents: [{ id: "agent_1", name: "Agent 1", temperature: 0.5 }],
@@ -704,7 +781,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId2,
         workflowId: mockWorkflowId,
         version: 2,
-        workflowData: {
+        data: {
           nodes: [{ id: "node_1", type: "start", data: { x: 100 } }],
           edges: [],
           agents: [{ id: "agent_1", name: "Agent 1", temperature: 0.7 }],
@@ -716,7 +793,11 @@ describe("WorkflowVersionManager", () => {
         .mockResolvedValueOnce(version1 as any)
         .mockResolvedValueOnce(version2 as any);
 
-      const result = await versionManager.compareVersions(mockVersionId1, mockVersionId2);
+      const result = await versionManager.compareVersions(
+        mockWorkflowId,
+        mockVersionId1,
+        mockVersionId2
+      );
 
       expect(result.diff.nodesModified).toBe(1);
       expect(result.diff.agentsModified).toBe(1);
@@ -728,7 +809,7 @@ describe("WorkflowVersionManager", () => {
       vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(undefined);
 
       await expect(
-        versionManager.compareVersions("nonexistent_ver", mockVersionId2)
+        versionManager.compareVersions(mockWorkflowId, "nonexistent_ver", mockVersionId2)
       ).rejects.toThrow("One or both versions not found");
     });
 
@@ -739,7 +820,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: { nodes: [], edges: [], agents: [] },
+        data: { nodes: [], edges: [], agents: [] },
         createdAt: new Date(),
       };
 
@@ -748,7 +829,41 @@ describe("WorkflowVersionManager", () => {
         .mockResolvedValueOnce(undefined);
 
       await expect(
-        versionManager.compareVersions(mockVersionId1, "nonexistent_ver")
+        versionManager.compareVersions(mockWorkflowId, mockVersionId1, "nonexistent_ver")
+      ).rejects.toThrow("One or both versions not found");
+    });
+
+    it("rejects two versions from the same unauthorized workflow", async () => {
+      const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst)
+        .mockResolvedValueOnce({
+          id: mockVersionId1,
+          workflowId: "foreign_workflow",
+        } as any)
+        .mockResolvedValueOnce({
+          id: mockVersionId2,
+          workflowId: "foreign_workflow",
+        } as any);
+
+      await expect(
+        versionManager.compareVersions(mockWorkflowId, mockVersionId1, mockVersionId2)
+      ).rejects.toBeInstanceOf(WorkflowVersionNotFoundError);
+    });
+
+    it("rejects a mixed pair of authorized and unauthorized versions", async () => {
+      const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst)
+        .mockResolvedValueOnce({
+          id: mockVersionId1,
+          workflowId: mockWorkflowId,
+        } as any)
+        .mockResolvedValueOnce({
+          id: mockVersionId2,
+          workflowId: "foreign_workflow",
+        } as any);
+
+      await expect(
+        versionManager.compareVersions(mockWorkflowId, mockVersionId1, mockVersionId2)
       ).rejects.toThrow("One or both versions not found");
     });
 
@@ -759,7 +874,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: [{ id: "node_1", type: "start" }],
           edges: [{ id: "edge_1", source: "node_1", target: "node_2" }],
           agents: [{ id: "agent_1", name: "Agent 1" }],
@@ -771,7 +886,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId2,
         workflowId: mockWorkflowId,
         version: 2,
-        workflowData: {
+        data: {
           nodes: [{ id: "node_1", type: "start" }],
           edges: [{ id: "edge_1", source: "node_1", target: "node_2" }],
           agents: [{ id: "agent_1", name: "Agent 1" }],
@@ -783,7 +898,11 @@ describe("WorkflowVersionManager", () => {
         .mockResolvedValueOnce(version1 as any)
         .mockResolvedValueOnce(version2 as any);
 
-      const result = await versionManager.compareVersions(mockVersionId1, mockVersionId2);
+      const result = await versionManager.compareVersions(
+        mockWorkflowId,
+        mockVersionId1,
+        mockVersionId2
+      );
 
       expect(result.diff.nodesAdded).toBe(0);
       expect(result.diff.nodesRemoved).toBe(0);
@@ -799,6 +918,10 @@ describe("WorkflowVersionManager", () => {
   describe("tagVersion", () => {
     it("should tag a version with production label", async () => {
       const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce({
+        id: mockVersionId1,
+        workflowId: mockWorkflowId,
+      } as any);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -815,6 +938,10 @@ describe("WorkflowVersionManager", () => {
 
     it("should tag a version with semantic version", async () => {
       const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce({
+        id: mockVersionId1,
+        workflowId: mockWorkflowId,
+      } as any);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -830,6 +957,10 @@ describe("WorkflowVersionManager", () => {
 
     it("should tag a version with custom label", async () => {
       const { db } = await import("../../db");
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce({
+        id: mockVersionId1,
+        workflowId: mockWorkflowId,
+      } as any);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -853,12 +984,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 0,
+        successCount: 0,
         successRate: 0,
         avgDuration: 0,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -871,8 +1003,10 @@ describe("WorkflowVersionManager", () => {
       const setFn = (db.update as any).mock.results[0].value.set;
       expect(setFn).toHaveBeenCalledWith({
         executionCount: 1,
+        successCount: 1,
         successRate: 100,
         avgDuration: 5000,
+        totalDuration: 5000,
       });
     });
 
@@ -884,12 +1018,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 0,
+        successCount: 0,
         successRate: 0,
         avgDuration: 0,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -902,8 +1037,10 @@ describe("WorkflowVersionManager", () => {
       const setFn = (db.update as any).mock.results[0].value.set;
       expect(setFn).toHaveBeenCalledWith({
         executionCount: 1,
+        successCount: 0,
         successRate: 0,
         avgDuration: 3000,
+        totalDuration: 3000,
       });
     });
 
@@ -915,12 +1052,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 4,
+        successCount: 3,
         successRate: 75, // 3 out of 4 successful
         avgDuration: 4000,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -945,12 +1083,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 3,
+        successCount: 3,
         successRate: 100,
         avgDuration: 4000,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -967,6 +1106,30 @@ describe("WorkflowVersionManager", () => {
       expect(updateCall.avgDuration).toBe(5000);
     });
 
+    it("uses the cumulative duration instead of multiplying a rounded historical average", async () => {
+      const { db } = await import("../../db");
+      execute.mockResolvedValueOnce({
+        rows: [
+          {
+            id: mockVersionId1,
+            execution_count: 3,
+            success_count: 2,
+            avg_duration: 2,
+            total_duration: 5,
+          },
+        ],
+      });
+      await versionManager.updateVersionStats(mockWorkflowId, true, 0);
+      const setFn = (db.update as any).mock.results[0].value.set;
+      expect(setFn).toHaveBeenCalledWith({
+        executionCount: 4,
+        successCount: 3,
+        totalDuration: 5,
+        successRate: 75,
+        avgDuration: 1,
+      });
+    });
+
     it("should handle first execution starting from zero", async () => {
       const { db } = await import("../../db");
 
@@ -975,12 +1138,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 0,
+        successCount: 0,
         successRate: 0,
         avgDuration: 0,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -993,15 +1157,17 @@ describe("WorkflowVersionManager", () => {
       const setFn = (db.update as any).mock.results[0].value.set;
       expect(setFn).toHaveBeenCalledWith({
         executionCount: 1,
+        successCount: 1,
         successRate: 100,
         avgDuration: 3000,
+        totalDuration: 3000,
       });
     });
 
     it("should not update if no version exists", async () => {
       const { db } = await import("../../db");
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(undefined);
+      mockStatsRow();
 
       await versionManager.updateVersionStats(mockWorkflowId, true, 5000);
 
@@ -1016,12 +1182,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: null,
+        successCount: null,
         successRate: null,
         avgDuration: null,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -1034,8 +1201,10 @@ describe("WorkflowVersionManager", () => {
       const setFn = (db.update as any).mock.results[0].value.set;
       expect(setFn).toHaveBeenCalledWith({
         executionCount: 1,
+        successCount: 1,
         successRate: 100,
         avgDuration: 4000,
+        totalDuration: 4000,
       });
     });
   });
@@ -1048,7 +1217,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -1119,7 +1288,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: complexWorkflowData,
+        data: complexWorkflowData,
         createdAt: new Date(),
       };
 
@@ -1159,9 +1328,9 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
@@ -1185,9 +1354,9 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
@@ -1212,9 +1381,9 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValueOnce({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([version1]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...version1, ...submitted }]),
+        })),
       } as any);
 
       const v1 = await versionManager.createVersion(mockWorkflowId, mockUserId);
@@ -1234,9 +1403,9 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValueOnce({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([version2]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...version2, ...submitted }]),
+        })),
       } as any);
 
       const v2 = await versionManager.createVersion(mockWorkflowId, mockUserId);
@@ -1262,7 +1431,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: [],
           edges: [],
           agents: [],
@@ -1273,14 +1442,14 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
 
-      const data = result.workflowData as any;
+      const data = result.data as any;
       expect(data.nodes).toEqual([]);
       expect(data.edges).toEqual([]);
     });
@@ -1301,7 +1470,7 @@ describe("WorkflowVersionManager", () => {
         id: mockVersionId1,
         workflowId: mockWorkflowId,
         version: 1,
-        workflowData: {
+        data: {
           nodes: mockWorkflow.nodes,
           edges: mockWorkflow.edges,
           agents: mockAgents,
@@ -1312,14 +1481,14 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);
 
-      const data = result.workflowData as any;
+      const data = result.data as any;
       expect(data.description).toBeNull();
     });
 
@@ -1331,12 +1500,13 @@ describe("WorkflowVersionManager", () => {
         workflowId: mockWorkflowId,
         version: 1,
         executionCount: 3,
+        successCount: 2,
         successRate: 66, // 2/3
         avgDuration: 3333,
         createdAt: new Date(),
       };
 
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(existingVersion as any);
+      mockStatsRow(existingVersion);
 
       vi.mocked(db.update).mockReturnValue({
         set: vi.fn().mockReturnValue({
@@ -1378,9 +1548,9 @@ describe("WorkflowVersionManager", () => {
       };
 
       vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([newVersion]),
-        }),
+        values: vi.fn((submitted) => ({
+          returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
+        })),
       } as any);
 
       const result = await versionManager.createVersion(mockWorkflowId, mockUserId);

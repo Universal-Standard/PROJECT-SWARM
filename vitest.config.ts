@@ -9,16 +9,7 @@ export default defineConfig({
     environment: "happy-dom",
     setupFiles: ["./tests/setup.ts"],
     include: ["**/*.{test,spec}.{js,ts,jsx,tsx}"],
-    exclude: [
-      "node_modules",
-      "dist",
-      ".git",
-      "client/src/__tests__/e2e",
-      "tests/e2e/**",
-      // Transitional baseline only. The full release gate re-enables these suites;
-      // tracked as RED acceptance debt in issue #213 and the migration record.
-      "server/lib/__tests__/workflow-version.test.ts",
-    ],
+    exclude: ["node_modules", "dist", ".git", "client/src/__tests__/e2e", "tests/e2e/**"],
     coverage: {
       provider: "v8",
       reporter: ["text", "json", "html", "lcov"],

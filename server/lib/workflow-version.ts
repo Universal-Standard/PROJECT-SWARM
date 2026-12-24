@@ -1,12 +1,6 @@
 import { db } from "../db";
-import {
-  workflowVersions,
-  workflows,
-  agents,
-  type WorkflowVersion,
-  type InsertWorkflowVersion,
-} from "@shared/schema";
-import { eq, desc, and } from "drizzle-orm";
+import { workflowVersions, workflows, agents, type WorkflowVersion } from "@shared/schema";
+import { eq, desc, and, sql } from "drizzle-orm";
 import type { WorkflowNode, WorkflowEdge } from "../types/workflow";
 import { logger } from "./logger";
 
@@ -33,6 +27,13 @@ interface WorkflowData {
   description: string | null;
 }
 
+export class WorkflowVersionNotFoundError extends Error {
+  constructor(message = "Version not found") {
+    super(message);
+    this.name = "WorkflowVersionNotFoundError";
+  }
+}
+
 export class WorkflowVersionManager {
   /**
    * Create a new version of a workflow
@@ -42,65 +43,78 @@ export class WorkflowVersionManager {
     userId: string,
     commitMessage?: string
   ): Promise<WorkflowVersion> {
-    // Get current workflow data
-    const workflow = await db.query.workflows.findFirst({
-      where: eq(workflows.id, workflowId),
+    return db.transaction(async (tx) => {
+      const lock = await tx.execute(
+        sql`SELECT id FROM workflows WHERE id = ${workflowId} FOR UPDATE`
+      );
+      if (lock.rows.length === 0) throw new Error("Workflow not found");
+
+      // Get current workflow data
+      const workflow = await tx.query.workflows.findFirst({
+        where: eq(workflows.id, workflowId),
+      });
+
+      if (!workflow) {
+        throw new Error("Workflow not found");
+      }
+
+      // Get workflow agents
+      const workflowAgents = await tx.query.agents.findMany({
+        where: eq(agents.workflowId, workflowId),
+      });
+
+      // Get latest version number
+      const latestVersions = await tx.query.workflowVersions.findMany({
+        where: eq(workflowVersions.workflowId, workflowId),
+        orderBy: [desc(workflowVersions.version)],
+        limit: 1,
+      });
+
+      const latestVersion = latestVersions[0];
+      const newVersionNumber = (latestVersion?.version || 0) + 1;
+
+      // Prepare workflow data
+      const workflowData: WorkflowData = {
+        nodes: workflow.nodes as WorkflowNode[],
+        edges: workflow.edges as WorkflowEdge[],
+        agents: workflowAgents.map((agent) => ({
+          id: agent.id,
+          name: agent.name,
+          role: agent.role,
+          description: agent.description,
+          provider: agent.provider,
+          model: agent.model,
+          systemPrompt: agent.systemPrompt,
+          temperature: agent.temperature,
+          maxTokens: agent.maxTokens,
+          capabilities: agent.capabilities,
+          nodeId: agent.nodeId,
+          position: agent.position,
+        })),
+        name: workflow.name,
+        description: workflow.description,
+      };
+
+      // Create version
+      const [version] = await tx
+        .insert(workflowVersions)
+        .values({
+          workflowId,
+          userId,
+          version: newVersionNumber,
+          commitMessage: commitMessage || `Version ${newVersionNumber}`,
+          parentVersionId: latestVersion?.id ?? null,
+          executionCount: 0,
+          successCount: 0,
+          successRate: 0,
+          avgDuration: 0,
+          totalDuration: 0,
+          data: workflowData as unknown,
+        })
+        .returning();
+
+      return version;
     });
-
-    if (!workflow) {
-      throw new Error("Workflow not found");
-    }
-
-    // Get workflow agents
-    const workflowAgents = await db.query.agents.findMany({
-      where: eq(agents.workflowId, workflowId),
-    });
-
-    // Get latest version number
-    const latestVersions = await db.query.workflowVersions.findMany({
-      where: eq(workflowVersions.workflowId, workflowId),
-      orderBy: [desc(workflowVersions.version)],
-      limit: 1,
-    });
-
-    const latestVersion = latestVersions[0];
-    const newVersionNumber = (latestVersion?.version || 0) + 1;
-
-    // Prepare workflow data
-    const workflowData: WorkflowData = {
-      nodes: workflow.nodes as WorkflowNode[],
-      edges: workflow.edges as WorkflowEdge[],
-      agents: workflowAgents.map((agent) => ({
-        id: agent.id,
-        name: agent.name,
-        role: agent.role,
-        description: agent.description,
-        provider: agent.provider,
-        model: agent.model,
-        systemPrompt: agent.systemPrompt,
-        temperature: agent.temperature,
-        maxTokens: agent.maxTokens,
-        capabilities: agent.capabilities,
-        nodeId: agent.nodeId,
-        position: agent.position,
-      })),
-      name: workflow.name,
-      description: workflow.description,
-    };
-
-    // Create version
-    const [version] = await db
-      .insert(workflowVersions)
-      .values({
-        workflowId,
-        userId,
-        version: newVersionNumber,
-        commitMessage: commitMessage || `Version ${newVersionNumber}`,
-        data: workflowData as unknown,
-      })
-      .returning();
-
-    return version;
   }
 
   /**
@@ -117,9 +131,20 @@ export class WorkflowVersionManager {
    * Get a specific version
    */
   async getVersion(versionId: string): Promise<WorkflowVersion | undefined> {
-    return await db.query.workflowVersions.findFirst({
+    return db.query.workflowVersions.findFirst({
       where: eq(workflowVersions.id, versionId),
     });
+  }
+
+  /** Look up a snapshot within an already authorized workflow. */
+  async getScopedVersion(
+    workflowId: string,
+    versionId: string
+  ): Promise<WorkflowVersion | undefined> {
+    const version = await db.query.workflowVersions.findFirst({
+      where: and(eq(workflowVersions.id, versionId), eq(workflowVersions.workflowId, workflowId)),
+    });
+    return version?.workflowId === workflowId ? version : undefined;
   }
 
   /**
@@ -180,6 +205,7 @@ export class WorkflowVersionManager {
    * Compare two versions and return differences
    */
   async compareVersions(
+    workflowId: string,
     versionId1: string,
     versionId2: string
   ): Promise<{
@@ -196,15 +222,17 @@ export class WorkflowVersionManager {
       agentsModified: number;
     };
   }> {
-    const version1 = await this.getVersion(versionId1);
-    const version2 = await this.getVersion(versionId2);
+    const version1 = await this.getScopedVersion(workflowId, versionId1);
+    const version2 = await this.getScopedVersion(workflowId, versionId2);
 
     if (!version1 || !version2) {
-      throw new Error("One or both versions not found");
+      throw new WorkflowVersionNotFoundError("One or both versions not found");
     }
 
     const data1 = version1.data as WorkflowData;
     const data2 = version2.data as WorkflowData;
+    const agents1 = data1.agents || [];
+    const agents2 = data2.agents || [];
 
     // Calculate differences
     const nodes1Ids = new Set(data1.nodes.map((n) => n.id));
@@ -224,14 +252,14 @@ export class WorkflowVersionManager {
     const edgesAdded = data2.edges.filter((e) => !edges1Ids.has(e.id)).length;
     const edgesRemoved = data1.edges.filter((e) => !edges2Ids.has(e.id)).length;
 
-    const agents1Ids = new Set(data1.agents.map((a) => a.id));
-    const agents2Ids = new Set(data2.agents.map((a) => a.id));
+    const agents1Ids = new Set(agents1.map((a) => a.id));
+    const agents2Ids = new Set(agents2.map((a) => a.id));
 
-    const agentsAdded = data2.agents.filter((a) => !agents1Ids.has(a.id)).length;
-    const agentsRemoved = data1.agents.filter((a) => !agents2Ids.has(a.id)).length;
-    const agentsModified = data2.agents.filter((a) => {
+    const agentsAdded = agents2.filter((a) => !agents1Ids.has(a.id)).length;
+    const agentsRemoved = agents1.filter((a) => !agents2Ids.has(a.id)).length;
+    const agentsModified = agents2.filter((a) => {
       if (!agents1Ids.has(a.id)) return false;
-      const oldAgent = data1.agents.find((oa) => oa.id === a.id);
+      const oldAgent = agents1.find((oa) => oa.id === a.id);
       return JSON.stringify(oldAgent) !== JSON.stringify(a);
     }).length;
 
@@ -252,28 +280,61 @@ export class WorkflowVersionManager {
   }
 
   /**
-   * Tag a version (e.g., "production", "v1.0", "stable") via commit message update
+   * Tag a version (e.g., "production", "v1.0", "stable") without modifying the immutable commit message
    */
-  async tagVersion(versionId: string, tag: string): Promise<void> {
+  async tagVersion(versionId: string, tag: string | null): Promise<void> {
     const version = await this.getVersion(versionId);
     if (!version) throw new Error("Version not found");
     await db
       .update(workflowVersions)
-      .set({ commitMessage: tag })
+      .set({ tag: tag?.trim() || null })
       .where(eq(workflowVersions.id, versionId));
   }
 
   /**
-   * Update version statistics after execution (no-op: stats not stored in schema)
+   * Persist statistics for the latest version of a workflow, matching existing
+   * orchestrator call sites. Exact executed-snapshot attribution requires an
+   * execution-level version binding and is not provided by this API.
    */
-  async updateVersionStats(
-    _workflowId: string,
-    _success: boolean,
-    _duration: number
-  ): Promise<void> {
-    // Statistics tracking is not currently persisted in the workflow_versions schema.
-    // This method is intentionally a no-op; implement by adding stats columns to the schema.
-    logger.debug("updateVersionStats called but not implemented — stats not persisted in schema");
+  async updateVersionStats(workflowId: string, success: boolean, duration: number): Promise<void> {
+    if (!Number.isFinite(duration) || duration < 0) {
+      throw new Error("Execution duration must be finite and non-negative");
+    }
+    await db.transaction(async (tx) => {
+      const result = await tx.execute(sql`
+        SELECT id, execution_count, success_count, total_duration
+        FROM workflow_versions
+        WHERE workflow_id = ${workflowId}
+        ORDER BY version DESC
+        LIMIT 1
+        FOR UPDATE
+      `);
+      const current = result.rows[0] as
+        | {
+            id: string;
+            execution_count: number | string | null;
+            success_count: number | string | null;
+            total_duration: number | string | null;
+          }
+        | undefined;
+      if (!current) {
+        logger.debug("Skipping version stats update because no version was found", { workflowId });
+        return;
+      }
+      const executionCount = Number(current.execution_count ?? 0) + 1;
+      const successCount = Number(current.success_count ?? 0) + (success ? 1 : 0);
+      const totalDuration = Number(current.total_duration ?? 0) + Math.round(duration);
+      await tx
+        .update(workflowVersions)
+        .set({
+          executionCount,
+          successCount,
+          totalDuration,
+          successRate: Math.round((successCount / executionCount) * 100),
+          avgDuration: Math.round(totalDuration / executionCount),
+        })
+        .where(eq(workflowVersions.id, current.id));
+    });
   }
 
   /**

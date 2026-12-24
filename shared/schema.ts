@@ -6,6 +6,9 @@ import {
   timestamp,
   jsonb,
   integer,
+  bigint,
+  foreignKey,
+  uniqueIndex,
   boolean,
   index,
 } from "drizzle-orm/pg-core";
@@ -229,6 +232,13 @@ export const workflowVersions = pgTable(
       .notNull()
       .references(() => workflows.id, { onDelete: "cascade" }),
     version: integer("version").notNull(),
+    parentVersionId: varchar("parent_version_id"),
+    tag: text("tag"),
+    executionCount: integer("execution_count").default(0).notNull(),
+    successCount: integer("success_count").default(0).notNull(),
+    successRate: integer("success_rate").default(0).notNull(),
+    avgDuration: integer("avg_duration").default(0).notNull(),
+    totalDuration: bigint("total_duration", { mode: "number" }).default(0).notNull(),
     data: jsonb("data").notNull(), // Complete workflow snapshot (nodes, edges, config)
     commitMessage: text("commit_message"),
     userId: varchar("user_id")
@@ -237,7 +247,15 @@ export const workflowVersions = pgTable(
     isActive: boolean("is_active").default(false).notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  (table) => [index("idx_workflow_versions").on(table.workflowId, table.version.desc())]
+  (table) => [
+    index("idx_workflow_versions").on(table.workflowId, table.version.desc()),
+    uniqueIndex("idx_workflow_versions_unique_version").on(table.workflowId, table.version),
+    foreignKey({
+      columns: [table.parentVersionId],
+      foreignColumns: [table.id],
+      name: "workflow_versions_parent_version_id_fk",
+    }).onDelete("set null"),
+  ]
 );
 
 // Phase 3A: Scheduled Executions

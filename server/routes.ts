@@ -1214,7 +1214,7 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
   });
 
   // Phase 3A: Workflow Versioning API
-  const { versionManager } = await import("./lib/workflow-version");
+  const { versionManager, WorkflowVersionNotFoundError } = await import("./lib/workflow-version");
 
   app.get("/api/workflows/:id/versions", isAuthenticated, async (req: any, res) => {
     try {
@@ -1241,7 +1241,7 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const version = await versionManager.getVersion(req.params.versionId);
+      const version = await versionManager.getScopedVersion(req.params.id, req.params.versionId);
       if (!version) {
         return res.status(404).json({ error: "Version not found" });
       }
@@ -1386,19 +1386,35 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const comparison = await versionManager.compareVersions(req.params.v1, req.params.v2);
+      const comparison = await versionManager.compareVersions(
+        req.params.id,
+        req.params.v1,
+        req.params.v2
+      );
       res.json(comparison);
     } catch (error: any) {
+      if (error instanceof WorkflowVersionNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
       res.status(500).json({ error: getErrorMessage(error) });
     }
   });
 
   app.put("/api/versions/:versionId/tag", isAuthenticated, async (req: any, res) => {
     try {
-      const { tag } = req.body;
+      const userId = getUserId(req);
+      const version = await versionManager.getVersion(req.params.versionId);
+      const workflow = version ? await storage.getWorkflowById(version.workflowId) : undefined;
+      if (!version || !workflow || workflow.userId !== userId) {
+        return res.status(404).json({ error: "Version not found" });
+      }
+      const { tag } = z.object({ tag: z.string().trim().max(80).nullable() }).parse(req.body);
       await versionManager.tagVersion(req.params.versionId, tag);
       res.json({ success: true });
     } catch (error: any) {
+      if (error.name === "ZodError") {
+        return res.status(400).json({ error: "Invalid input", details: error.issues });
+      }
       res.status(500).json({ error: getErrorMessage(error) });
     }
   });
