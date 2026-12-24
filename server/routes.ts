@@ -322,7 +322,8 @@ export async function registerRoutes(app: Express) {
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const result = workflowValidator.validate(workflow);
+      const agents = await storage.getAgentsByWorkflowId(workflow.id);
+      const result = workflowValidator.validate(workflow, agents);
       res.json(result);
     } catch (error: any) {
       res.status(500).json({ error: getErrorMessage(error) });

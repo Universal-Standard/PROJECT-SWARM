@@ -353,6 +353,7 @@ function WorkflowBuilderContent() {
         setLocation(`/app/workflow-builder/${data.id}`);
       }
       queryClient.invalidateQueries({ queryKey: ["/api/workflows"] });
+      setExecutionValidationErrors([]);
       toast({
         title: "Workflow Saved",
         description: "Your workflow has been saved successfully.",
@@ -396,9 +397,18 @@ function WorkflowBuilderContent() {
       setLocation(`/executions/${execution.id}`);
     },
     onError: (error: Error) => {
-      if (error instanceof ApiRequestError) {
+      setExecutionValidationErrors([]);
+      if (error instanceof ApiRequestError && error.status === 400) {
         const bodyJson = error.bodyJson as { details?: ValidationError[] } | undefined;
-        if (Array.isArray(bodyJson?.details)) {
+        if (
+          Array.isArray(bodyJson?.details) &&
+          bodyJson.details.every(
+            (detail) =>
+              typeof detail?.field === "string" &&
+              typeof detail?.code === "string" &&
+              typeof detail?.message === "string"
+          )
+        ) {
           setExecutionValidationErrors(bodyJson.details);
           setShowValidation(true);
         }

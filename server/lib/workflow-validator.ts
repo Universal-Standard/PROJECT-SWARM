@@ -2,6 +2,11 @@ import { z } from "zod/v4";
 import type { Agent, Workflow } from "@shared/schema";
 import { ValidationError, WorkflowValidationError } from "@shared/errors";
 
+const nonemptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
 interface WorkflowNode {
   id: string;
   type: string;
@@ -225,16 +230,31 @@ export class WorkflowValidator {
   /**
    * Validates a workflow for common issues
    */
-  validate(
-    workflow: Workflow,
-    agents: Agent[] = []
-  ): { valid: boolean; errors: ValidationError[] } {
+  validate(workflow: Workflow, agents?: Agent[]): { valid: boolean; errors: ValidationError[] } {
     const errors: ValidationError[] = [];
+    // Workflow nodes and edges are JSONB values, so static casts alone are insufficient.
+    if (!Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
+      errors.push({
+        field: "workflow",
+        message: "Nodes and edges must be arrays",
+        code: "INVALID_GRAPH_FORMAT",
+      });
+      return { valid: false, errors };
+    }
     const nodes = workflow.nodes as WorkflowNode[];
     const edges = workflow.edges as WorkflowEdge[];
 
+    if (nodes.some((node) => !isRecord(node)) || edges.some((edge) => !isRecord(edge))) {
+      errors.push({
+        field: "workflow",
+        message: "Each node and edge must be an object",
+        code: "INVALID_GRAPH_ELEMENT",
+      });
+      return { valid: false, errors };
+    }
+
     // Check if workflow has nodes
-    if (!nodes || nodes.length === 0) {
+    if (nodes.length === 0) {
       errors.push({
         field: "nodes",
         message: "Workflow must have at least one node",
@@ -246,6 +266,10 @@ export class WorkflowValidator {
     // Validate nodes have required fields
     const nodeFieldErrors = this.validateNodeFields(nodes);
     errors.push(...nodeFieldErrors);
+    const edgeErrors = this.validateEdges(nodes, edges);
+    errors.push(...edgeErrors);
+    // Never traverse malformed or ambiguous identifiers.
+    if (errors.length > 0) return { valid: false, errors };
 
     // Detect cycles in the workflow
     const cycleErrors = this.detectCycles(nodes, edges);
@@ -259,13 +283,10 @@ export class WorkflowValidator {
     const disconnectedErrors = this.detectDisconnectedSegments(nodes, edges);
     errors.push(...disconnectedErrors);
 
-    // Validate edge connections
-    const edgeErrors = this.validateEdges(nodes, edges);
-    errors.push(...edgeErrors);
-
-    // Validate agent configurations when available
-    const agentConfigErrors = this.validateAgentConfigurations(nodes, agents);
-    errors.push(...agentConfigErrors);
+    // Omitted agents means graph-only validation; an explicit empty array means no configurations.
+    if (agents !== undefined) {
+      errors.push(...this.validateAgentConfigurations(workflow.id, nodes, agents));
+    }
 
     return {
       valid: errors.length === 0,
@@ -279,8 +300,9 @@ export class WorkflowValidator {
   private validateNodeFields(nodes: WorkflowNode[]): ValidationError[] {
     const errors: ValidationError[] = [];
 
+    const ids = new Set<string>();
     for (const node of nodes) {
-      if (!node.id) {
+      if (!nonemptyString(node.id)) {
         errors.push({
           field: `nodes`,
           message: "Node is missing required field: id",
@@ -288,7 +310,18 @@ export class WorkflowValidator {
         });
       }
 
-      if (!node.type) {
+      if (nonemptyString(node.id)) {
+        if (ids.has(node.id)) {
+          errors.push({
+            field: "nodes",
+            message: `Duplicate node ID "${node.id}"`,
+            code: "DUPLICATE_NODE_ID",
+          });
+        }
+        ids.add(node.id);
+      }
+
+      if (!nonemptyString(node.type)) {
         errors.push({
           field: `nodes[${node.id}].type`,
           message: `Node "${node.id}" is missing required field: type`,
@@ -296,16 +329,23 @@ export class WorkflowValidator {
         });
       }
 
-      // For agent nodes, validate essential data fields
+      // The current execution engine only supports agent nodes; other types would be skipped.
+      if (nonemptyString(node.type) && node.type !== "agent") {
+        errors.push({
+          field: `nodes[${node.id}].type`,
+          message: `Unsupported node type "${node.type}"`,
+          code: "UNSUPPORTED_NODE_TYPE",
+        });
+      }
       if (node.type === "agent") {
-        if (!node.data) {
+        if (!isRecord(node.data)) {
           errors.push({
             field: `nodes[${node.id}].data`,
             message: `Agent node "${node.id}" is missing data`,
             code: "MISSING_NODE_DATA",
           });
         } else {
-          if (!node.data.role) {
+          if (!nonemptyString(node.data.role)) {
             errors.push({
               field: `nodes[${node.id}].data.role`,
               message: `Agent node "${node.id}" is missing role`,
@@ -313,7 +353,7 @@ export class WorkflowValidator {
             });
           }
 
-          if (!node.data.provider) {
+          if (!nonemptyString(node.data.provider)) {
             errors.push({
               field: `nodes[${node.id}].data.provider`,
               message: `Agent node "${node.id}" is missing provider`,
@@ -321,7 +361,7 @@ export class WorkflowValidator {
             });
           }
 
-          if (!node.data.model) {
+          if (!nonemptyString(node.data.model)) {
             errors.push({
               field: `nodes[${node.id}].data.model`,
               message: `Agent node "${node.id}" is missing model`,
@@ -333,8 +373,8 @@ export class WorkflowValidator {
 
       if (
         !node.position ||
-        typeof node.position.x !== "number" ||
-        typeof node.position.y !== "number"
+        !Number.isFinite(node.position.x) ||
+        !Number.isFinite(node.position.y)
       ) {
         errors.push({
           field: `nodes[${node.id}].position`,
@@ -351,56 +391,30 @@ export class WorkflowValidator {
    * Detects cycles in the workflow graph using DFS
    */
   private detectCycles(nodes: WorkflowNode[], edges: WorkflowEdge[]): ValidationError[] {
-    const errors: ValidationError[] = [];
-    const adjList = new Map<string, string[]>();
-    const visited = new Set<string>();
-    const recStack = new Set<string>();
-
-    // Build adjacency list
-    nodes.forEach((node) => adjList.set(node.id, []));
-    edges.forEach((edge) => {
-      const neighbors = adjList.get(edge.source) || [];
-      neighbors.push(edge.target);
-      adjList.set(edge.source, neighbors);
-    });
-
-    // DFS to detect cycles
-    const dfs = (nodeId: string, path: string[]): boolean => {
-      visited.add(nodeId);
-      recStack.add(nodeId);
-      path.push(nodeId);
-
-      const neighbors = adjList.get(nodeId) || [];
-      for (const neighbor of neighbors) {
-        if (!visited.has(neighbor)) {
-          if (dfs(neighbor, [...path])) {
-            return true;
-          }
-        } else if (recStack.has(neighbor)) {
-          // Cycle detected
-          const cycleStartIndex = path.indexOf(neighbor);
-          const cycle = [...path.slice(cycleStartIndex), neighbor];
-          errors.push({
-            field: "edges",
-            message: `Circular dependency detected: ${cycle.join(" → ")}`,
-            code: "CIRCULAR_DEPENDENCY",
-          });
-          return true;
-        }
-      }
-
-      recStack.delete(nodeId);
-      return false;
-    };
-
-    // Check all nodes for cycles
-    for (const node of nodes) {
-      if (!visited.has(node.id)) {
-        dfs(node.id, []);
+    const adjacency = new Map(nodes.map((node) => [node.id, [] as string[]]));
+    const indegree = new Map(nodes.map((node) => [node.id, 0]));
+    for (const edge of edges) {
+      adjacency.get(edge.source)!.push(edge.target);
+      indegree.set(edge.target, indegree.get(edge.target)! + 1);
+    }
+    // Kahn's algorithm avoids recursion/stack exhaustion on long valid DAGs.
+    const queue = nodes.filter((node) => indegree.get(node.id) === 0).map((node) => node.id);
+    for (let index = 0; index < queue.length; index++) {
+      for (const next of adjacency.get(queue[index])!) {
+        const remaining = indegree.get(next)! - 1;
+        indegree.set(next, remaining);
+        if (remaining === 0) queue.push(next);
       }
     }
-
-    return errors;
+    return queue.length === nodes.length
+      ? []
+      : [
+          {
+            field: "edges",
+            message: "Circular dependency detected in workflow",
+            code: "CIRCULAR_DEPENDENCY",
+          },
+        ];
   }
 
   /**
@@ -464,8 +478,8 @@ export class WorkflowValidator {
       const component: string[] = [];
       visited.add(startNode);
 
-      while (queue.length > 0) {
-        const current = queue.shift()!;
+      for (let index = 0; index < queue.length; index++) {
+        const current = queue[index];
         component.push(current);
 
         const neighbors = adjList.get(current) || new Set();
@@ -507,8 +521,9 @@ export class WorkflowValidator {
     const errors: ValidationError[] = [];
     const nodeIds = new Set(nodes.map((n) => n.id));
 
+    const ids = new Set<string>();
     for (const edge of edges) {
-      if (!edge.id) {
+      if (!nonemptyString(edge.id)) {
         errors.push({
           field: "edges",
           message: "Edge is missing required field: id",
@@ -516,7 +531,18 @@ export class WorkflowValidator {
         });
       }
 
-      if (!edge.source) {
+      if (nonemptyString(edge.id)) {
+        if (ids.has(edge.id)) {
+          errors.push({
+            field: "edges",
+            message: `Duplicate edge ID "${edge.id}"`,
+            code: "DUPLICATE_EDGE_ID",
+          });
+        }
+        ids.add(edge.id);
+      }
+
+      if (!nonemptyString(edge.source)) {
         errors.push({
           field: `edges[${edge.id}].source`,
           message: `Edge "${edge.id}" is missing source`,
@@ -530,7 +556,7 @@ export class WorkflowValidator {
         });
       }
 
-      if (!edge.target) {
+      if (!nonemptyString(edge.target)) {
         errors.push({
           field: `edges[${edge.id}].target`,
           message: `Edge "${edge.id}" is missing target`,
@@ -551,12 +577,31 @@ export class WorkflowValidator {
   /**
    * Validates that agent nodes are backed by valid agent configurations
    */
-  private validateAgentConfigurations(nodes: WorkflowNode[], agents: Agent[]): ValidationError[] {
+  private validateAgentConfigurations(
+    workflowId: string,
+    nodes: WorkflowNode[],
+    agents: Agent[]
+  ): ValidationError[] {
     const errors: ValidationError[] = [];
     const agentNodes = nodes.filter((node) => node.type === "agent");
 
     const agentByNodeId = new Map<string, Agent>();
     for (const agent of agents) {
+      if (agent.workflowId !== workflowId) {
+        errors.push({
+          field: "agents",
+          message: "Agent configuration belongs to another workflow",
+          code: "AGENT_WORKFLOW_MISMATCH",
+        });
+        continue;
+      }
+      if (agentByNodeId.has(agent.nodeId)) {
+        errors.push({
+          field: `agents[${agent.nodeId}]`,
+          message: "Multiple agent configurations for the same node",
+          code: "DUPLICATE_AGENT_CONFIGURATION",
+        });
+      }
       agentByNodeId.set(agent.nodeId, agent);
     }
 
@@ -571,7 +616,7 @@ export class WorkflowValidator {
         continue;
       }
 
-      if (!agent.name?.trim()) {
+      if (!nonemptyString(agent.name)) {
         errors.push({
           field: `agents[${agent.id}].name`,
           message: `Agent configuration for node "${node.id}" is missing a name`,
@@ -579,7 +624,7 @@ export class WorkflowValidator {
         });
       }
 
-      if (!agent.role?.trim()) {
+      if (!nonemptyString(agent.role)) {
         errors.push({
           field: `agents[${agent.id}].role`,
           message: `Agent configuration for node "${node.id}" is missing a role`,
@@ -587,7 +632,7 @@ export class WorkflowValidator {
         });
       }
 
-      if (!agent.provider?.trim()) {
+      if (!nonemptyString(agent.provider)) {
         errors.push({
           field: `agents[${agent.id}].provider`,
           message: `Agent configuration for node "${node.id}" is missing a provider`,
@@ -595,7 +640,7 @@ export class WorkflowValidator {
         });
       }
 
-      if (!agent.model?.trim()) {
+      if (!nonemptyString(agent.model)) {
         errors.push({
           field: `agents[${agent.id}].model`,
           message: `Agent configuration for node "${node.id}" is missing a model`,
@@ -610,7 +655,7 @@ export class WorkflowValidator {
   /**
    * Throws a WorkflowValidationError if validation fails
    */
-  validateOrThrow(workflow: Workflow, agents: Agent[] = []): void {
+  validateOrThrow(workflow: Workflow, agents?: Agent[]): void {
     const result = this.validate(workflow, agents);
     if (!result.valid) {
       throw new WorkflowValidationError(result.errors);

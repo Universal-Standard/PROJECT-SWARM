@@ -23,6 +23,50 @@ interface ConnectionValidatorProps {
   onEdgesChange?: (edges: Edge[]) => void;
 }
 
+export function countConnectedComponents(nodes: Node[], edges: Edge[]): number {
+  const neighbors = new Map(nodes.map((node) => [node.id, new Set<string>()]));
+  for (const edge of edges) {
+    if (!neighbors.has(edge.source) || !neighbors.has(edge.target)) continue;
+    neighbors.get(edge.source)!.add(edge.target);
+    neighbors.get(edge.target)!.add(edge.source);
+  }
+  const visited = new Set<string>();
+  let components = 0;
+  for (const nodeId of neighbors.keys()) {
+    if (visited.has(nodeId)) continue;
+    components++;
+    const queue = [nodeId];
+    visited.add(nodeId);
+    for (let index = 0; index < queue.length; index++) {
+      for (const next of neighbors.get(queue[index])!) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return components;
+}
+
+export function hasDirectedCycle(nodes: Node[], edges: Edge[]): boolean {
+  const indegree = new Map(nodes.map((node) => [node.id, 0]));
+  const adjacency = new Map(nodes.map((node) => [node.id, [] as string[]]));
+  for (const edge of edges) {
+    if (!indegree.has(edge.source) || !indegree.has(edge.target)) continue;
+    indegree.set(edge.target, indegree.get(edge.target)! + 1);
+    adjacency.get(edge.source)!.push(edge.target);
+  }
+  const queue = [...indegree].filter(([, degree]) => degree === 0).map(([id]) => id);
+  for (let index = 0; index < queue.length; index++) {
+    for (const next of adjacency.get(queue[index])!) {
+      const degree = indegree.get(next)! - 1;
+      indegree.set(next, degree);
+      if (degree === 0) queue.push(next);
+    }
+  }
+  return queue.length !== indegree.size;
+}
+
 export function ConnectionValidator({
   nodes,
   edges,
@@ -34,13 +78,11 @@ export function ConnectionValidator({
     const incomingCount = new Map<string, number>();
     const outgoingCount = new Map<string, number>();
     const totalConnectionCount = new Map<string, number>();
-    const adjacency = new Map<string, string[]>();
 
     nodes.forEach((node) => {
       incomingCount.set(node.id, 0);
       outgoingCount.set(node.id, 0);
       totalConnectionCount.set(node.id, 0);
-      adjacency.set(node.id, []);
     });
 
     edges.forEach((edge) => {
@@ -48,63 +90,23 @@ export function ConnectionValidator({
       outgoingCount.set(edge.source, (outgoingCount.get(edge.source) || 0) + 1);
       totalConnectionCount.set(edge.source, (totalConnectionCount.get(edge.source) || 0) + 1);
       totalConnectionCount.set(edge.target, (totalConnectionCount.get(edge.target) || 0) + 1);
-
-      const neighbors = adjacency.get(edge.source) || [];
-      neighbors.push(edge.target);
-      adjacency.set(edge.source, neighbors);
     });
 
-    // Check for circular dependencies
-    const detectCycles = () => {
-      const visited = new Set<string>();
-      const recursionStack = new Set<string>();
-      const cycles: string[][] = [];
-
-      const dfs = (nodeId: string, path: string[]): boolean => {
-        visited.add(nodeId);
-        recursionStack.add(nodeId);
-        path.push(nodeId);
-
-        const neighbors = adjacency.get(nodeId) || [];
-
-        for (const neighbor of neighbors) {
-          if (!visited.has(neighbor)) {
-            if (dfs(neighbor, [...path])) {
-              return true;
-            }
-          } else if (recursionStack.has(neighbor)) {
-            const cycleStart = path.indexOf(neighbor);
-            if (cycleStart !== -1) {
-              cycles.push([...path.slice(cycleStart), neighbor]);
-            }
-            return true;
-          }
-        }
-
-        recursionStack.delete(nodeId);
-        return false;
-      };
-
-      nodes.forEach((node) => {
-        if (!visited.has(node.id)) {
-          dfs(node.id, []);
-        }
+    if (hasDirectedCycle(nodes, edges)) {
+      foundIssues.push({
+        id: "cycle",
+        type: "error",
+        title: "Circular Dependency Detected",
+        description: "The workflow contains a circular dependency.",
       });
+    }
 
-      return cycles;
-    };
-
-    const cycles = detectCycles();
-    if (cycles.length > 0) {
-      cycles.forEach((cycle, index) => {
-        const cycleNodes = cycle.map((id) => nodes.find((n) => n.id === id)?.data?.label || id);
-        foundIssues.push({
-          id: `cycle-${index}`,
-          type: "error",
-          title: "Circular Dependency Detected",
-          description: `Cycle found: ${cycleNodes.join(" → ")}`,
-          nodeIds: cycle,
-        });
+    if (nodes.length === 0) {
+      foundIssues.push({
+        id: "empty-workflow",
+        type: "error",
+        title: "Empty Workflow",
+        description: "Add at least one agent before execution.",
       });
     }
 
@@ -123,6 +125,15 @@ export function ConnectionValidator({
         });
       }
     });
+
+    const components = countConnectedComponents(nodes, edges);
+    if (components > 1)
+      foundIssues.push({
+        id: "disconnected-workflow",
+        type: "error",
+        title: "Disconnected Workflow",
+        description: `Workflow has ${components} disconnected segments. All nodes must be connected.`,
+      });
 
     // Check for invalid edge references
     const nodeIds = new Set(nodes.map((node) => node.id));
@@ -337,34 +348,10 @@ export function useWorkflowValidation(nodes: Node[], edges: Edge[]) {
     let errorCount = 0;
     let warningCount = 0;
 
-    const visited = new Set<string>();
-    const recursionStack = new Set<string>();
-
-    const dfs = (nodeId: string): boolean => {
-      visited.add(nodeId);
-      recursionStack.add(nodeId);
-
-      const outgoingEdges = edges.filter((e) => e.source === nodeId);
-      for (const edge of outgoingEdges) {
-        if (!visited.has(edge.target)) {
-          if (dfs(edge.target)) {
-            return true;
-          }
-        } else if (recursionStack.has(edge.target)) {
-          return true;
-        }
-      }
-
-      recursionStack.delete(nodeId);
-      return false;
-    };
-
-    for (const node of nodes) {
-      if (!visited.has(node.id) && dfs(node.id)) {
-        errorCount++;
-        break;
-      }
-    }
+    if (hasDirectedCycle(nodes, edges)) errorCount++;
+    if (nodes.length === 0) errorCount++;
+    const incoming = new Set(edges.map((edge) => edge.target));
+    const outgoing = new Set(edges.map((edge) => edge.source));
 
     const nodeIds = new Set(nodes.map((node) => node.id));
     for (const edge of edges) {
@@ -374,8 +361,8 @@ export function useWorkflowValidation(nodes: Node[], edges: Edge[]) {
     }
 
     for (const node of nodes) {
-      const hasIncoming = edges.some((e) => e.target === node.id);
-      const hasOutgoing = edges.some((e) => e.source === node.id);
+      const hasIncoming = incoming.has(node.id);
+      const hasOutgoing = outgoing.has(node.id);
       if (!hasIncoming && !hasOutgoing && nodes.length > 1) {
         errorCount++;
       }
@@ -407,9 +394,11 @@ export function useWorkflowValidation(nodes: Node[], edges: Edge[]) {
       }
     }
 
+    if (countConnectedComponents(nodes, edges) > 1) errorCount++;
+
     // Keep non-blocking informational warning for multiple entry points
     const nodesWithoutIncoming = nodes.filter(
-      (node) => !edges.some((e) => e.target === node.id) && edges.some((e) => e.source === node.id)
+      (node) => !incoming.has(node.id) && outgoing.has(node.id)
     );
     if (nodesWithoutIncoming.length > 1) {
       warningCount++;

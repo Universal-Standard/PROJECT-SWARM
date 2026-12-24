@@ -201,4 +201,92 @@ describe("workflowValidator", () => {
       ).toBe(true);
     }
   });
+
+  const validNode = (id: string) => ({
+    id,
+    type: "agent",
+    data: { role: "Coder", provider: "openai", model: "gpt-4o" },
+    position: { x: 0, y: 0 },
+  });
+
+  it("distinguishes graph-only checks from an explicitly empty persisted-agent list", () => {
+    const workflow = createWorkflow([validNode("node-1")], []);
+    expect(workflowValidator.validate(workflow).valid).toBe(true);
+    expect(workflowValidator.validate(workflow, []).errors.map((e) => e.code)).toContain(
+      "MISSING_AGENT_CONFIGURATION"
+    );
+  });
+
+  it.each([{ nodes: {} }, { edges: null }, { nodes: [null] }, { edges: [null] }])(
+    "rejects malformed persisted JSON without throwing: %j",
+    (overrides) => {
+      const workflow = { ...createWorkflow([validNode("node-1")], []), ...overrides } as Workflow;
+      expect(workflowValidator.validate(workflow).valid).toBe(false);
+      expect(() => workflowValidator.validateOrThrow(workflow)).toThrow(WorkflowValidationError);
+    }
+  );
+
+  it("rejects duplicate node IDs and malformed field values before traversal", () => {
+    const workflow = createWorkflow([validNode("node-1"), validNode("node-1")], []);
+    expect(workflowValidator.validate(workflow).errors.map((e) => e.code)).toContain(
+      "DUPLICATE_NODE_ID"
+    );
+    const bad = { ...validNode("node-1"), data: { role: {}, provider: " ", model: "gpt-4o" } };
+    expect(workflowValidator.validate(createWorkflow([bad], [])).errors.map((e) => e.code)).toEqual(
+      expect.arrayContaining(["MISSING_AGENT_ROLE", "MISSING_AGENT_PROVIDER"])
+    );
+  });
+
+  it("rejects unsupported node types that orchestration would otherwise skip", () => {
+    const workflow = createWorkflow([{ ...validNode("node-1"), type: "unknown" }], []);
+    expect(workflowValidator.validate(workflow).errors.map((e) => e.code)).toContain(
+      "UNSUPPORTED_NODE_TYPE"
+    );
+  });
+
+  it("rejects duplicate edge IDs", () => {
+    const workflow = createWorkflow(
+      [validNode("a"), validNode("b"), validNode("c")],
+      [
+        { id: "same", source: "a", target: "b" },
+        { id: "same", source: "b", target: "c" },
+      ]
+    );
+    expect(workflowValidator.validate(workflow).errors.map((e) => e.code)).toContain(
+      "DUPLICATE_EDGE_ID"
+    );
+  });
+
+  it("rejects duplicate and cross-workflow persisted agent configurations", () => {
+    const workflow = createWorkflow([validNode("node-1")], []);
+    const agent = createAgent();
+    expect(
+      workflowValidator
+        .validate(workflow, [agent, createAgent({ id: "agent-2" })])
+        .errors.map((e) => e.code)
+    ).toContain("DUPLICATE_AGENT_CONFIGURATION");
+    expect(
+      workflowValidator
+        .validate(workflow, [createAgent({ workflowId: "other-workflow" })])
+        .errors.map((e) => e.code)
+    ).toContain("AGENT_WORKFLOW_MISMATCH");
+  });
+
+  it("rejects disconnected subgraphs even if all nodes have an edge", () => {
+    const workflow = createWorkflow(["a", "b", "c", "d"].map(validNode), [
+      { id: "e1", source: "a", target: "b" },
+      { id: "e2", source: "c", target: "d" },
+    ]);
+    expect(workflowValidator.validate(workflow).errors.map((e) => e.code)).toContain(
+      "DISCONNECTED_WORKFLOW"
+    );
+  });
+
+  it("validates a long DAG without recursive stack exhaustion", () => {
+    const nodes = Array.from({ length: 12000 }, (_, i) => validNode(`n${i}`));
+    const edges = nodes
+      .slice(1)
+      .map((node, i) => ({ id: `e${i}`, source: nodes[i].id, target: node.id }));
+    expect(workflowValidator.validate(createWorkflow(nodes, edges)).valid).toBe(true);
+  });
 });
