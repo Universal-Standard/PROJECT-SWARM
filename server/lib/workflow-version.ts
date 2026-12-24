@@ -3,6 +3,7 @@ import { workflowVersions, workflows, agents, type WorkflowVersion } from "@shar
 import { eq, desc, and, sql } from "drizzle-orm";
 import type { WorkflowNode, WorkflowEdge } from "../types/workflow";
 import { logger } from "./logger";
+import { z } from "zod/v4";
 
 interface AgentData {
   id: string;
@@ -15,6 +16,10 @@ interface AgentData {
   temperature: number | null;
   maxTokens: number | null;
   capabilities: unknown;
+  topP: number | null;
+  frequencyPenalty: number | null;
+  presencePenalty: number | null;
+  stopSequences: unknown;
   nodeId: string;
   position: unknown;
 }
@@ -32,6 +37,86 @@ export class WorkflowVersionNotFoundError extends Error {
     super(message);
     this.name = "WorkflowVersionNotFoundError";
   }
+}
+
+export class WorkflowRestoreConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowRestoreConflictError";
+  }
+}
+
+const positionSchema = z.looseObject({ x: z.number(), y: z.number() });
+const restoreSnapshotSchema = z.looseObject({
+  name: z.string(),
+  description: z.string().nullable(),
+  nodes: z.array(
+    z.looseObject({
+      id: z.string().min(1),
+      type: z.string(),
+      position: positionSchema,
+      data: z.looseObject({ agentId: z.string().optional() }),
+    })
+  ),
+  edges: z.array(
+    z.looseObject({
+      id: z.string().min(1),
+      source: z.string(),
+      target: z.string(),
+    })
+  ),
+  agents: z.array(
+    z.looseObject({
+      id: z.string().min(1),
+      name: z.string(),
+      role: z.string(),
+      description: z.string().nullable(),
+      provider: z.string(),
+      model: z.string(),
+      systemPrompt: z.string().nullable(),
+      temperature: z.number().int().nullable(),
+      maxTokens: z.number().int().nullable(),
+      capabilities: z.array(z.unknown()).nullable(),
+      topP: z.number().int().nullable(),
+      frequencyPenalty: z.number().int().nullable(),
+      presencePenalty: z.number().int().nullable(),
+      stopSequences: z.array(z.string()).nullable(),
+      nodeId: z.string().min(1),
+      position: positionSchema,
+    })
+  ),
+});
+
+function validateRestoreSnapshot(data: unknown) {
+  const result = restoreSnapshotSchema.safeParse(data);
+  if (!result.success) {
+    throw new WorkflowRestoreConflictError(
+      "Version snapshot is incomplete or invalid; no changes made"
+    );
+  }
+  const snapshot = result.data;
+  const nodeIds = new Set(snapshot.nodes.map((node) => node.id));
+  const edgeIds = new Set(snapshot.edges.map((edge) => edge.id));
+  const agentIds = new Set(snapshot.agents.map((agent) => agent.id));
+  const agentByNode = new Map(snapshot.agents.map((agent) => [agent.nodeId, agent]));
+  const agentNodes = snapshot.nodes.filter((node) => node.type === "agent");
+  if (
+    nodeIds.size !== snapshot.nodes.length ||
+    edgeIds.size !== snapshot.edges.length ||
+    agentIds.size !== snapshot.agents.length ||
+    agentByNode.size !== snapshot.agents.length ||
+    snapshot.edges.some((edge) => !nodeIds.has(edge.source) || !nodeIds.has(edge.target)) ||
+    agentNodes.length !== snapshot.agents.length ||
+    agentNodes.some((node) => {
+      const agent = agentByNode.get(node.id);
+      return !agent || (node.data.agentId !== undefined && node.data.agentId !== agent.id);
+    })
+  ) {
+    throw new WorkflowRestoreConflictError(
+      "Version snapshot has inconsistent agent or graph references; no changes made"
+    );
+  }
+  return snapshot;
 }
 
 export class WorkflowVersionManager {
@@ -88,6 +173,10 @@ export class WorkflowVersionManager {
           temperature: agent.temperature,
           maxTokens: agent.maxTokens,
           capabilities: agent.capabilities,
+          topP: agent.topP,
+          frequencyPenalty: agent.frequencyPenalty,
+          presencePenalty: agent.presencePenalty,
+          stopSequences: agent.stopSequences,
           nodeId: agent.nodeId,
           position: agent.position,
         })),
@@ -151,54 +240,119 @@ export class WorkflowVersionManager {
    * Restore workflow to a specific version
    */
   async restoreVersion(workflowId: string, versionId: string, userId: string): Promise<void> {
-    const version = await this.getVersion(versionId);
-    if (!version) {
-      throw new Error("Version not found");
-    }
+    await db.transaction(async (tx) => {
+      // Serialize with createVersion and authorize again while holding the lock.
+      const lock = await tx.execute(sql`
+        SELECT id FROM workflows WHERE id = ${workflowId} AND user_id = ${userId} FOR UPDATE
+      `);
+      if (lock.rows.length === 0) throw new WorkflowVersionNotFoundError();
 
-    if (version.workflowId !== workflowId) {
-      throw new Error("Version does not belong to this workflow");
-    }
+      const version = await tx.query.workflowVersions.findFirst({
+        where: and(eq(workflowVersions.id, versionId), eq(workflowVersions.workflowId, workflowId)),
+      });
+      if (!version || version.workflowId !== workflowId) throw new WorkflowVersionNotFoundError();
+      const snapshot = validateRestoreSnapshot(version.data);
 
-    const workflowData = version.data as WorkflowData;
-
-    // Update workflow
-    await db
-      .update(workflows)
-      .set({
-        nodes: workflowData.nodes as unknown,
-        edges: workflowData.edges as unknown,
-        name: workflowData.name,
-        description: workflowData.description,
-        updatedAt: new Date(),
-      })
-      .where(eq(workflows.id, workflowId));
-
-    // Delete existing agents
-    await db.delete(agents).where(eq(agents.workflowId, workflowId));
-
-    // Recreate agents from version data
-    if (workflowData.agents && workflowData.agents.length > 0) {
-      for (const agentData of workflowData.agents) {
-        await db.insert(agents).values({
-          workflowId,
-          name: agentData.name,
-          role: agentData.role,
-          description: agentData.description,
-          provider: agentData.provider,
-          model: agentData.model,
-          systemPrompt: agentData.systemPrompt,
-          temperature: agentData.temperature,
-          maxTokens: agentData.maxTokens,
-          capabilities: agentData.capabilities || [],
-          nodeId: agentData.nodeId,
-          position: agentData.position,
-        });
+      // Lock existing agent identities. Never delete an agent to restore: that
+      // cascades historical messages and nulls execution/knowledge references.
+      const live = await tx.execute(sql`
+        SELECT id FROM agents WHERE workflow_id = ${workflowId} FOR UPDATE
+      `);
+      const liveIds = new Set(live.rows.map((row) => String(row.id)));
+      const snapshotIds = new Set(snapshot.agents.map((agent) => agent.id));
+      if ([...liveIds].some((id) => !snapshotIds.has(id))) {
+        throw new WorkflowRestoreConflictError(
+          "Restore would remove live agents and may destroy their history; no changes made"
+        );
       }
-    }
 
-    // Create a new version marking the restoration
-    await this.createVersion(workflowId, userId, `Restored from version ${version.version}`);
+      // All authoritative workflow and agent writes, and the restoration record,
+      // take place in this transaction. Keep original snapshot data untouched.
+      await tx
+        .update(workflows)
+        .set({
+          nodes: snapshot.nodes,
+          edges: snapshot.edges,
+          name: snapshot.name,
+          description: snapshot.description,
+          updatedAt: new Date(),
+        })
+        .where(eq(workflows.id, workflowId));
+
+      for (const agent of snapshot.agents) {
+        const {
+          id,
+          name,
+          role,
+          description,
+          provider,
+          model,
+          systemPrompt,
+          temperature,
+          maxTokens,
+          capabilities,
+          topP,
+          frequencyPenalty,
+          presencePenalty,
+          stopSequences,
+          nodeId,
+          position,
+        } = agent;
+        const values = {
+          name,
+          role,
+          description,
+          provider,
+          model,
+          systemPrompt,
+          temperature,
+          maxTokens,
+          capabilities,
+          topP,
+          frequencyPenalty,
+          presencePenalty,
+          stopSequences,
+          nodeId,
+          position,
+        };
+        if (liveIds.has(id)) {
+          const updated = await tx
+            .update(agents)
+            .set(values)
+            .where(and(eq(agents.id, id), eq(agents.workflowId, workflowId)))
+            .returning({ id: agents.id });
+          if (updated.length !== 1)
+            throw new WorkflowRestoreConflictError("Agent changed during restoration");
+        } else {
+          // Preserve historical identity; never take over an ID from another workflow.
+          const inserted = await tx
+            .insert(agents)
+            .values({ id, workflowId, ...values })
+            .onConflictDoNothing({ target: agents.id })
+            .returning({ id: agents.id });
+          if (inserted.length !== 1)
+            throw new WorkflowRestoreConflictError("Historical agent identity is unavailable");
+        }
+      }
+
+      const [latestVersion] = await tx.query.workflowVersions.findMany({
+        where: eq(workflowVersions.workflowId, workflowId),
+        orderBy: [desc(workflowVersions.version)],
+        limit: 1,
+      });
+      const [restored] = await tx
+        .insert(workflowVersions)
+        .values({
+          workflowId,
+          userId,
+          version: (latestVersion?.version ?? version.version) + 1,
+          commitMessage: `Restored from version ${version.version}`,
+          parentVersionId: latestVersion?.id ?? version.id,
+          data: version.data,
+        })
+        .returning();
+      if (!restored) throw new WorkflowRestoreConflictError("Could not record restoration");
+    });
   }
 
   /**

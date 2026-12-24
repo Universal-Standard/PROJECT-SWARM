@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { WorkflowVersionManager, WorkflowVersionNotFoundError } from "../workflow-version";
+import {
+  WorkflowVersionManager,
+  WorkflowVersionNotFoundError,
+  WorkflowRestoreConflictError,
+} from "../workflow-version";
 
 // Mock dependencies
 vi.mock("../../db", () => ({
@@ -35,8 +39,8 @@ describe("WorkflowVersionManager", () => {
     name: "Test Workflow",
     description: "A test workflow",
     nodes: [
-      { id: "node_1", type: "start", data: {} },
-      { id: "node_2", type: "agent", data: { agentId: "agent_1" } },
+      { id: "node_1", type: "start", position: { x: 0, y: 0 }, data: {} },
+      { id: "node_2", type: "agent", position: { x: 100, y: 100 }, data: { agentId: "agent_1" } },
     ],
     edges: [{ id: "edge_1", source: "node_1", target: "node_2" }],
     userId: mockUserId,
@@ -54,9 +58,13 @@ describe("WorkflowVersionManager", () => {
       provider: "openai",
       model: "gpt-4",
       systemPrompt: "You are a helpful assistant",
-      temperature: 0.7,
+      temperature: 70,
       maxTokens: 1000,
       capabilities: ["chat"],
+      topP: 90,
+      frequencyPenalty: 10,
+      presencePenalty: 5,
+      stopSequences: ["done"],
       nodeId: "node_2",
       position: { x: 100, y: 100 },
     },
@@ -395,257 +403,203 @@ describe("WorkflowVersionManager", () => {
   });
 
   describe("restoreVersion", () => {
-    it("should restore workflow to a specific version", async () => {
-      const { db } = await import("../../db");
-
-      const mockVersion = {
-        id: mockVersionId1,
-        workflowId: mockWorkflowId,
-        version: 2,
-        data: {
-          nodes: mockWorkflow.nodes,
-          edges: mockWorkflow.edges,
-          agents: mockAgents,
-          name: "Restored Workflow",
-          description: "Restored description",
-        },
-        createdAt: new Date(),
-      };
-
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(mockVersion as any);
-
-      // Mock workflow update
-      vi.mocked(db.update).mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue(undefined),
-        }),
-      } as any);
-
-      // Mock agent deletion
-      vi.mocked(db.delete).mockReturnValue({
-        where: vi.fn().mockResolvedValue(undefined),
-      } as any);
-
-      // Mock for creating restoration version
-      vi.mocked(db.query.workflows.findFirst).mockResolvedValueOnce({
-        ...mockWorkflow,
-        name: "Restored Workflow",
-        description: "Restored description",
-      } as any);
-      vi.mocked(db.query.agents.findMany).mockResolvedValueOnce(mockAgents as any);
-      vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce([mockVersion] as any);
-
-      const newVersion = {
-        id: "ver_new",
-        workflowId: mockWorkflowId,
-        version: 3,
-        commitMessage: "Restored from version 2",
-        createdAt: new Date(),
-      };
-
-      // Mock agent insertion (once per agent) and final version insert
-      vi.mocked(db.insert)
-        .mockReturnValueOnce({
-          values: vi.fn().mockResolvedValue(undefined),
-        } as any)
-        .mockReturnValueOnce({
-          values: vi.fn((submitted) => ({
-            returning: vi.fn().mockResolvedValue([{ ...newVersion, ...submitted }]),
-          })),
-        } as any);
-
-      await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
-
-      expect(db.update).toHaveBeenCalled();
-      expect(db.delete).toHaveBeenCalled();
+    const snapshot = () => ({
+      nodes: mockWorkflow.nodes,
+      edges: mockWorkflow.edges,
+      agents: mockAgents,
+      name: "Restored Workflow",
+      description: "Restored description",
+    });
+    const version = (data: unknown = snapshot()) => ({
+      id: mockVersionId1,
+      workflowId: mockWorkflowId,
+      version: 2,
+      data,
+      createdAt: new Date(),
     });
 
-    it("should restore agents from version data", async () => {
+    async function arrange(data: unknown = snapshot(), liveAgentIds = [mockAgents[0].id]) {
       const { db } = await import("../../db");
+      execute.mockResolvedValueOnce({ rows: [{ id: mockWorkflowId }] });
+      execute.mockResolvedValueOnce({ rows: liveAgentIds.map((id) => ({ id })) });
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(version(data) as any);
+      vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce([
+        { ...version(), id: "latest", version: 10 },
+      ] as any);
+      const workflowSet = vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) });
+      const existingAgentSet = vi.fn().mockReturnValue({
+        where: vi
+          .fn()
+          .mockReturnValue({ returning: vi.fn().mockResolvedValue([{ id: mockAgents[0].id }]) }),
+      });
+      vi.mocked(db.update)
+        .mockReturnValueOnce({ set: workflowSet } as any)
+        .mockReturnValueOnce({ set: existingAgentSet } as any);
+      const finalInsert = vi.fn((submitted) => ({
+        returning: vi.fn().mockResolvedValue([{ id: "restored", ...submitted }]),
+      }));
+      vi.mocked(db.insert).mockReturnValue({ values: finalInsert } as any);
+      return { db, workflowSet, existingAgentSet, finalInsert };
+    }
 
-      const mockVersion = {
-        id: mockVersionId1,
-        workflowId: mockWorkflowId,
-        version: 1,
-        data: {
-          nodes: mockWorkflow.nodes,
-          edges: mockWorkflow.edges,
-          agents: mockAgents,
-          name: mockWorkflow.name,
-          description: mockWorkflow.description,
-        },
-        createdAt: new Date(),
-      };
-
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(mockVersion as any);
-
-      vi.mocked(db.update).mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue(undefined),
-        }),
-      } as any);
-
-      vi.mocked(db.delete).mockReturnValue({
-        where: vi.fn().mockResolvedValue(undefined),
-      } as any);
-
-      // Mock for creating restoration version
-      vi.mocked(db.query.workflows.findFirst).mockResolvedValueOnce(mockWorkflow as any);
-      vi.mocked(db.query.agents.findMany).mockResolvedValueOnce(mockAgents as any);
-      vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce([mockVersion] as any);
-
-      const insertMock = vi.fn().mockResolvedValue(undefined);
-
-      // Mock agent insertion (once per agent) and final version insert
-      vi.mocked(db.insert)
-        .mockReturnValueOnce({
-          values: insertMock,
-        } as any)
-        .mockReturnValueOnce({
-          values: vi.fn().mockReturnValue({
-            returning: vi.fn().mockResolvedValue([{ id: "ver_new", version: 2 }]),
-          }),
-        } as any);
-
+    it("should restore workflow to a specific version within one transaction", async () => {
+      const { db, workflowSet, existingAgentSet, finalInsert } = await arrange();
+      const original = structuredClone(snapshot());
       await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
+      expect(db.transaction).toHaveBeenCalledTimes(1);
+      expect(db.delete).not.toHaveBeenCalled();
+      expect(workflowSet).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: original.name,
+          description: original.description,
+          nodes: original.nodes,
+          edges: original.edges,
+        })
+      );
+      expect(existingAgentSet).toHaveBeenCalledWith(
+        expect.objectContaining({
+          nodeId: mockAgents[0].nodeId,
+          topP: 90,
+          frequencyPenalty: 10,
+          presencePenalty: 5,
+          stopSequences: ["done"],
+        })
+      );
+      expect(finalInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: original,
+          parentVersionId: "latest",
+          commitMessage: "Restored from version 2",
+        })
+      );
+    });
 
-      // Should have inserted agents (once per agent)
-      expect(insertMock).toHaveBeenCalled();
+    it("should restore missing agents with their original identity", async () => {
+      const { db, finalInsert } = await arrange(snapshot(), []);
+      const agentInsert = vi.fn().mockReturnValue({
+        onConflictDoNothing: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([{ id: mockAgents[0].id }]),
+        }),
+      });
+      vi.mocked(db.insert).mockReturnValueOnce({ values: agentInsert } as any);
+      await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
+      expect(agentInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: mockAgents[0].id,
+          workflowId: mockWorkflowId,
+          nodeId: mockAgents[0].nodeId,
+        })
+      );
+      expect(finalInsert).toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
     });
 
     it("should handle restoration of workflow with no agents", async () => {
-      const { db } = await import("../../db");
-
-      const mockVersion = {
-        id: mockVersionId1,
-        workflowId: mockWorkflowId,
-        version: 1,
-        data: {
-          nodes: mockWorkflow.nodes,
-          edges: mockWorkflow.edges,
-          agents: [],
-          name: mockWorkflow.name,
-          description: mockWorkflow.description,
-        },
-        createdAt: new Date(),
-      };
-
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(mockVersion as any);
-
-      vi.mocked(db.update).mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue(undefined),
-        }),
-      } as any);
-
-      vi.mocked(db.delete).mockReturnValue({
-        where: vi.fn().mockResolvedValue(undefined),
-      } as any);
-
-      // Mock for creating restoration version
-      vi.mocked(db.query.workflows.findFirst).mockResolvedValueOnce(mockWorkflow as any);
-      vi.mocked(db.query.agents.findMany).mockResolvedValueOnce([]);
-      vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce([mockVersion] as any);
-
-      // Mock final version insert (no agent inserts since agents array is empty)
-      vi.mocked(db.insert).mockReturnValue({
-        values: vi.fn().mockReturnValue({
-          returning: vi.fn().mockResolvedValue([{ id: "ver_new", version: 2 }]),
-        }),
-      } as any);
-
+      const data = { ...snapshot(), nodes: [mockWorkflow.nodes[0]], edges: [], agents: [] };
+      const { db, finalInsert } = await arrange(data, []);
       await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
-
-      expect(db.delete).toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
+      expect(finalInsert).toHaveBeenCalledWith(expect.objectContaining({ data }));
     });
 
-    it("should create new version after restoration", async () => {
-      const { db } = await import("../../db");
-
-      const mockVersion = {
-        id: mockVersionId1,
-        workflowId: mockWorkflowId,
-        version: 5,
-        data: {
-          nodes: mockWorkflow.nodes,
-          edges: mockWorkflow.edges,
-          agents: mockAgents,
-          name: mockWorkflow.name,
-          description: mockWorkflow.description,
-        },
-        createdAt: new Date(),
-      };
-
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(mockVersion as any);
-
-      vi.mocked(db.update).mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue(undefined),
-        }),
-      } as any);
-
-      vi.mocked(db.delete).mockReturnValue({
-        where: vi.fn().mockResolvedValue(undefined),
-      } as any);
-
-      // Mock for creating restoration version
-      vi.mocked(db.query.workflows.findFirst).mockResolvedValueOnce(mockWorkflow as any);
-      vi.mocked(db.query.agents.findMany).mockResolvedValueOnce(mockAgents as any);
-      vi.mocked(db.query.workflowVersions.findMany).mockResolvedValueOnce([
-        { ...mockVersion, version: 10 },
-      ] as any);
-
-      const restorationVersion = {
-        id: "ver_restore",
-        workflowId: mockWorkflowId,
-        version: 11,
-        commitMessage: "Restored from version 5",
-        createdAt: new Date(),
-      };
-
-      // Mock agent insertion (once per agent) and final version insert
-      vi.mocked(db.insert)
-        .mockReturnValueOnce({
-          values: vi.fn().mockResolvedValue(undefined),
-        } as any)
-        .mockReturnValueOnce({
-          values: vi.fn((submitted) => ({
-            returning: vi.fn().mockResolvedValue([{ ...restorationVersion, ...submitted }]),
-          })),
-        } as any);
-
+    it("should create new version after restoration using latest version sequence", async () => {
+      const { finalInsert } = await arrange();
       await versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId);
-
-      // Should have been called for agents insert and version insert
-      expect(db.insert).toHaveBeenCalled();
+      expect(finalInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          version: 11,
+          parentVersionId: "latest",
+          commitMessage: "Restored from version 2",
+        })
+      );
     });
 
     it("should throw error if version not found", async () => {
       const { db } = await import("../../db");
-
       vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(undefined);
-
       await expect(
-        versionManager.restoreVersion(mockWorkflowId, "nonexistent_ver", mockUserId)
-      ).rejects.toThrow("Version not found");
+        versionManager.restoreVersion(mockWorkflowId, "missing", mockUserId)
+      ).rejects.toBeInstanceOf(WorkflowVersionNotFoundError);
+      expect(db.update).not.toHaveBeenCalled();
     });
 
-    it("should throw error if version belongs to different workflow", async () => {
+    it("should throw the same error if version belongs to different workflow", async () => {
       const { db } = await import("../../db");
-
-      const wrongVersion = {
-        id: mockVersionId1,
-        workflowId: "different_wf",
-        version: 1,
-        data: {},
-        createdAt: new Date(),
-      };
-
-      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce(wrongVersion as any);
-
+      vi.mocked(db.query.workflowVersions.findFirst).mockResolvedValueOnce({
+        ...version(),
+        workflowId: "foreign_workflow",
+      } as any);
       await expect(
         versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
-      ).rejects.toThrow("Version does not belong to this workflow");
+      ).rejects.toBeInstanceOf(WorkflowVersionNotFoundError);
+      expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it("does not mutate a workflow if the owner lock is not acquired", async () => {
+      const { db } = await import("../../db");
+      execute.mockResolvedValueOnce({ rows: [] });
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, "foreign_user")
+      ).rejects.toBeInstanceOf(WorkflowVersionNotFoundError);
+      expect(db.query.workflowVersions.findFirst).not.toHaveBeenCalled();
+      expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects incomplete historical advanced settings without writing anything", async () => {
+      const { topP: _missing, ...legacyAgent } = mockAgents[0];
+      const { db } = await arrange({ ...snapshot(), agents: [legacyAgent] });
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
+      ).rejects.toBeInstanceOf(WorkflowRestoreConflictError);
+      expect(db.update).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
+    });
+
+    it("rejects dangling agent links without writing anything", async () => {
+      const { db } = await arrange({ ...snapshot(), agents: [] });
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
+      ).rejects.toBeInstanceOf(WorkflowRestoreConflictError);
+      expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a restore requiring live agent deletion", async () => {
+      const { db } = await arrange(snapshot(), [mockAgents[0].id, "another-live-agent"]);
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
+      ).rejects.toThrow("Restore would remove live agents");
+      expect(db.update).not.toHaveBeenCalled();
+      expect(db.insert).not.toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
+    });
+
+    it("rejects an identity collision within the restore transaction", async () => {
+      const { db, finalInsert } = await arrange(snapshot(), []);
+      vi.mocked(db.insert).mockReturnValueOnce({
+        values: vi.fn().mockReturnValue({
+          onConflictDoNothing: vi.fn().mockReturnValue({
+            returning: vi.fn().mockResolvedValue([]),
+          }),
+        }),
+      } as any);
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
+      ).rejects.toThrow("Historical agent identity is unavailable");
+      expect(db.transaction).toHaveBeenCalledTimes(1);
+      expect(finalInsert).not.toHaveBeenCalled();
+      expect(db.delete).not.toHaveBeenCalled();
+    });
+
+    it("propagates a failed restoration record write out of its transaction", async () => {
+      const { db, finalInsert } = await arrange();
+      finalInsert.mockReturnValueOnce({
+        returning: vi.fn().mockRejectedValue(new Error("write failed")),
+      });
+      await expect(
+        versionManager.restoreVersion(mockWorkflowId, mockVersionId1, mockUserId)
+      ).rejects.toThrow("write failed");
+      expect(db.transaction).toHaveBeenCalledTimes(1);
     });
   });
 

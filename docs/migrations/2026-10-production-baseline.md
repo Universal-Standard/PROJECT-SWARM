@@ -32,7 +32,7 @@ repository SQLite/GitHub-Actions data plane is retired.
 ## Deployment migration
 
 1. Provision PostgreSQL and apply the current schema before deploying.
-2. Configure `DATABASE_URL`, `SESSION_SECRET`, `ENCRYPTION_KEY`, and the AI
+2. Configure `DATABASE_URL`, `SESSION_SECRET`, `ENCRYPTION_KEY`, `ENCRYPTION_SALT`, and the AI
    provider credentials required by the deployed workflows.
 3. Configure `CRON_SECRET` on the application and scheduler when schedules are
    enabled.
@@ -45,11 +45,11 @@ Historical SQLite data requires an explicit, reviewed export/import migration;
 this baseline does not fabricate a migration from a database file that is not
 present in the canonical repository.
 
-## Open production release acceptance blockers
+## Historical release acceptance debt (prior checkpoint)
 
 Recovery issue [#213](https://github.com/Universal-Standard/PROJECT-SWARM/issues/213)
-tracks the full release gate. The default baseline suite is a transitional
-integration gate; it is not a production-ready certification. Run
+tracks the full release gate. At that historical checkpoint, the default baseline suite was a transitional
+integration gate; it was not a production-ready certification. Run
 `npm run test:release` to execute all unit/integration suites, followed by
 Playwright, security audit, type-check, lint and production build.
 
@@ -64,7 +64,60 @@ no source changes) executed 106 tests: **65 passed, 41 failed**.
 | Workflow layout | 14/21 passed | 7 failures (async result treated as array and conflicting negative-grid expectations). Validate against the runtime contract and restore coverage. |
 | Cost tracker | 1/8 passed | 7 failures (test/mock fields diverge from persisted prompt/completion token and cost fields). Fix contract and ensure actual cost accounting is exercised. |
 
-These failures are **RED** release acceptance debt, not skipped-success checks.
+These failures were **RED** release acceptance debt at the historical checkpoint, not skipped-success checks.
 No release may be certified as production ready until the full gate passes and
 real infrastructure-dependent checks are verified. All original tests remain
 in the repository and runnable via the release config.
+
+
+## Recovery checkpoint — 2026-12-23 (Pacific)
+
+All four original test suites now run in both the baseline and release configurations.
+Independent testing on Node 22.16.0 at commit `9e8455f` reported 172/172 tests,
+zero root npm audit vulnerabilities, successful type check, format and build, and
+14/14 desktop/mobile Chromium smoke tests against disposable PostgreSQL 17.12.
+Coverage was 11.92% statements and lint reported 849 warnings (zero errors).
+These are not comprehensive production acceptance results; Firefox, WebKit,
+Docker, authenticated workflows, provider calls and non-root platform manifests
+remain unverified. Hosted CI failed before executing job steps.
+
+### Zero-cost independent verification
+
+On a trusted local machine with Node 22 and an isolated test PostgreSQL database:
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund --legacy-peer-deps
+npm run check
+npm run lint
+npm run format:check
+npm run test:release
+npm run test:coverage
+npm audit --audit-level=moderate
+npm run build
+````
+
+Never point test commands or `db:push --force` at a production database. Initialize
+a disposable database with the current schema and set local-only credentials.
+Use the committed Playwright configuration with a locally installed browser (or
+`npx playwright install`), then run `npm run test:e2e`. Production smoke checks
+must set unique test-only SESSION_SECRET, ENCRYPTION_KEY and ENCRYPTION_SALT.
+The recovery environment used a separately installed, pinned PostgreSQL binary
+and Chromium package without modifying the application's dependency manifest.
+No billable scanner, hosted runner or paid provider request is necessary for
+these checks. Do not report hosted CI or untested browser projects as passing.
+
+### Versioning and credential migration
+
+Apply `migrations/add-workflow-version-metadata.sql` before deploying the new
+versioning code, with a reviewed backup and duplicate-version reconciliation.
+The migration is transactional, additive, and rejects duplicates without deleting
+history. Keep production encryption key and salt stable; never use known default
+or placeholder values. If existing credentials used insecure fallback material,
+rotate or re-enter them through an explicit migration, not silent key changes.
+
+Restoration is transactional and preserves live agent identities and linked
+history. It intentionally rejects incomplete historical snapshots and changes that
+would delete live agents, rather than guessing settings or destroying history.
+Restore only while the workflow is idle; execution/restoration coordination and
+safe agent archival remain unfinished. The release gate still requires real
+identity/provider, integrated execution, deployment and rollback verification.

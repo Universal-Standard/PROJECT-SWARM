@@ -1214,7 +1214,8 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
   });
 
   // Phase 3A: Workflow Versioning API
-  const { versionManager, WorkflowVersionNotFoundError } = await import("./lib/workflow-version");
+  const { versionManager, WorkflowVersionNotFoundError, WorkflowRestoreConflictError } =
+    await import("./lib/workflow-version");
 
   app.get("/api/workflows/:id/versions", isAuthenticated, async (req: any, res) => {
     try {
@@ -1313,6 +1314,10 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
         await versionManager.restoreVersion(req.params.id, req.params.versionId, userId);
         res.json({ success: true });
       } catch (error: any) {
+        if (error instanceof WorkflowVersionNotFoundError)
+          return res.status(404).json({ error: error.message });
+        if (error instanceof WorkflowRestoreConflictError)
+          return res.status(409).json({ error: error.message });
         res.status(500).json({ error: getErrorMessage(error) });
       }
     }
