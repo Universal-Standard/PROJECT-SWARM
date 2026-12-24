@@ -322,7 +322,8 @@ export async function registerRoutes(app: Express) {
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const result = workflowValidator.validate(workflow);
+      const agents = await storage.getAgentsByWorkflowId(workflow.id);
+      const result = workflowValidator.validate(workflow, agents);
       res.json(result);
     } catch (error: any) {
       res.status(500).json({ error: getErrorMessage(error) });
@@ -526,6 +527,12 @@ export async function registerRoutes(app: Express) {
     } catch (error: any) {
       if (error.name === "ZodError") {
         return res.status(400).json({ error: "Invalid input", details: error.issues });
+      }
+      if (error instanceof WorkflowValidationError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+          details: error.errors,
+        });
       }
       res.status(500).json({ error: getErrorMessage(error) });
     }

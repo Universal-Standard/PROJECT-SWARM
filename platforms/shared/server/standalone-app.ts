@@ -21,6 +21,7 @@ import {
   insertExecutionSchema,
 } from "../../../shared/schema";
 import { z } from "zod/v4";
+import { WorkflowValidationError } from "../../../shared/errors";
 import type { Request, Response, NextFunction } from "express";
 import type { WorkflowNode } from "../../../server/types/workflow";
 
@@ -351,7 +352,8 @@ export function createStandaloneApp() {
       const workflow = await storage.getWorkflowById(req.params.id);
       if (!workflow) return res.status(404).json({ error: "Workflow not found" });
       if (workflow.userId !== userId) return res.status(403).json({ error: "Forbidden" });
-      res.json(workflowValidator.validate(workflow));
+      const agents = await storage.getAgentsByWorkflowId(workflow.id);
+      res.json(workflowValidator.validate(workflow, agents));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -434,6 +436,8 @@ export function createStandaloneApp() {
       const execution = await orchestrator.executeWorkflow(workflowId, input);
       res.json(execution);
     } catch (err: any) {
+      if (err instanceof WorkflowValidationError)
+        return res.status(err.statusCode).json({ error: err.message, details: err.errors });
       if (err.name === "ZodError")
         return res.status(400).json({ error: "Invalid input", details: err.issues });
       res.status(500).json({ error: err.message });
