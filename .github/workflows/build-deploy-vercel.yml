@@ -1,18 +1,12 @@
 name: "Deploy: Vercel Platform Variant"
 
+# Optional deployment, never an automatic branch gate.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "platforms/vercel/**"
-      - "platforms/shared/server/**"
-      - "client/src/**"
-      - "server/**"
-      - "shared/**"
   workflow_dispatch:
 
 jobs:
   build-and-deploy:
+    if: ${{ vars.ENABLE_VERCEL_DEPLOYMENT == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -26,7 +20,7 @@ jobs:
           cache: "npm"
 
       - name: Install root deps
-        run: npm ci
+        run: npm ci --legacy-peer-deps
 
       - name: Install platform deps
         run: npm ci

@@ -64,3 +64,11 @@ test.describe("Health Endpoints", () => {
     }
   });
 });
+
+test.describe("Access control without optional identity provider", () => {
+  test("should deny unauthenticated access to private workflows", async ({ request }) => {
+    const response = await request.get("/api/workflows");
+    expect([401, 503]).toContain(response.status());
+    expect(await response.json()).toHaveProperty("message");
+  });
+});

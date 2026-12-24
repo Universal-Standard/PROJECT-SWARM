@@ -20,9 +20,8 @@ import { createApp } from "../server/app";
  *     docs/deployment/) alongside this Vercel deployment, or migrate
  *     to a managed realtime service (Pusher, Ably, Supabase Realtime).
  *   - The in-process node-cron scheduler. Replaced on Vercel by
- *     GET /api/cron/tick, triggered by Vercel Cron (configured in
- *     vercel.json). See server/lib/scheduler-tick.ts for details and
- *     the precision caveat on the Hobby plan.
+ *     GET /api/cron/tick, optionally invoked by a single external scheduler.
+ *     vercel.json deliberately declares no default cron; see the setup guide.
  *
  * The Express app instance is built once per cold start and cached in
  * module scope so warm invocations (the same execution environment

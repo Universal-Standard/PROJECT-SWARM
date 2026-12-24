@@ -254,13 +254,19 @@ async function applyHierarchicalLayout(
   direction: LayoutDirection = "TB",
   spacing: number = 80
 ): Promise<Node[]> {
-  const isHorizontal = direction === "LR" || direction === "RL";
+  const elkDirection: Record<LayoutDirection, string> = {
+    TB: "DOWN",
+    BT: "UP",
+    LR: "RIGHT",
+    RL: "LEFT",
+  };
+  const nodeIds = new Set(nodes.map((node) => node.id));
 
   const graph = {
     id: "root",
     layoutOptions: {
       "elk.algorithm": "layered",
-      "elk.direction": direction,
+      "elk.direction": elkDirection[direction],
       "elk.spacing.nodeNode": String(spacing),
       "elk.layered.spacing.nodeNodeBetweenLayers": String(spacing),
       "elk.spacing.edgeNode": String(spacing / 2),
@@ -270,11 +276,13 @@ async function applyHierarchicalLayout(
       width: node.width || DEFAULT_NODE_WIDTH,
       height: node.height || DEFAULT_NODE_HEIGHT,
     })),
-    edges: edges.map((edge) => ({
-      id: edge.id,
-      sources: [edge.source],
-      targets: [edge.target],
-    })),
+    edges: edges
+      .filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target))
+      .map((edge) => ({
+        id: edge.id,
+        sources: [edge.source],
+        targets: [edge.target],
+      })),
   };
 
   const layout = await elk.layout(graph);
@@ -301,11 +309,21 @@ async function applyHierarchicalLayout(
  */
 function applyForceLayout(nodes: Node[], edges: Edge[], spacing: number = 100): Node[] {
   // Simple force-directed layout implementation
-  const layoutNodes = nodes.map((node) => ({
-    ...node,
-    position: node.position,
-    velocity: { x: 0, y: 0 },
-  }));
+  const occupied = new Set<string>();
+  const layoutNodes = nodes.map((node, index) => {
+    const original = node.position;
+    const angle = (index * 2 * Math.PI) / nodes.length;
+    const position = {
+      x: Number.isFinite(original.x) ? original.x : 0,
+      y: Number.isFinite(original.y) ? original.y : 0,
+    };
+    if (occupied.has(`${position.x},${position.y}`)) {
+      position.x = Math.cos(angle) * spacing;
+      position.y = Math.sin(angle) * spacing;
+    }
+    occupied.add(`${position.x},${position.y}`);
+    return { ...node, position, velocity: { x: 0, y: 0 } };
+  });
 
   const iterations = 50;
   const repulsionStrength = 5000;
@@ -361,7 +379,12 @@ function applyForceLayout(nodes: Node[], edges: Edge[], spacing: number = 100): 
     });
   }
 
-  return layoutNodes.map(({ velocity, ...node }) => node);
+  const minX = Math.min(...layoutNodes.map((node) => node.position.x));
+  const minY = Math.min(...layoutNodes.map((node) => node.position.y));
+  return layoutNodes.map(({ velocity, ...node }) => ({
+    ...node,
+    position: { x: node.position.x - minX + 100, y: node.position.y - minY + 100 },
+  }));
 }
 
 /**
@@ -413,6 +436,8 @@ export async function applyLayout(
   if (nodes.length === 0) return nodes;
 
   const { algorithm, direction = "TB", spacing = 100 } = options;
+  if (!Number.isFinite(spacing) || spacing <= 0)
+    throw new RangeError("Layout spacing must be positive and finite");
 
   switch (algorithm) {
     case "hierarchical":
@@ -435,10 +460,15 @@ export function snapToGrid(
   position: { x: number; y: number },
   gridSize: number
 ): { x: number; y: number } {
-  return {
-    x: Math.round(position.x / gridSize) * gridSize,
-    y: Math.round(position.y / gridSize) * gridSize,
-  };
+  if (!Number.isFinite(gridSize) || gridSize <= 0) {
+    throw new RangeError("Grid size must be positive and finite");
+  }
+  if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+    throw new RangeError("Grid coordinates must be finite");
+  }
+  const snap = (value: number) =>
+    Math.sign(value) * Math.round(Math.abs(value) / gridSize) * gridSize || 0;
+  return { x: snap(position.x), y: snap(position.y) };
 }
 
 /**

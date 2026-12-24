@@ -92,7 +92,7 @@ Add these secrets to your GitHub repository:
 | `NETLIFY_AUTH_TOKEN` | From https://app.netlify.com/user/applications/personal |
 | `NETLIFY_SITE_ID` | From Site settings → General → Site ID |
 
-The `.github/workflows/build-deploy-netlify.yml` workflow will auto-deploy on every push to `main`.
+The deployment workflow is manual opt-in only. Set repository variable `ENABLE_NETLIFY_DEPLOYMENT=true` and configure existing credentials before dispatch. Do not assume paid quotas or features are available.
 
 ## Local Development
 

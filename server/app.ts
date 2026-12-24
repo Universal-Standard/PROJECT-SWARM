@@ -60,8 +60,7 @@ export async function createApp(): Promise<Express> {
   // CORS must be applied early, before routes
   app.use(corsMiddleware);
 
-  // Global rate limiting
-  app.use(globalRateLimiter);
+  // The global limiter is mounted once below, after liveness/readiness.
   app.use("/api/auth", authRateLimiter);
   app.use("/api/webhooks/trigger", webhookRateLimiter);
   app.use("/api", apiRateLimiter);
@@ -72,27 +71,11 @@ export async function createApp(): Promise<Express> {
   app.use((req, res, next) => {
     const start = Date.now();
     const path = req.path;
-    let capturedJsonResponse: Record<string, any> | undefined = undefined;
-
-    const originalResJson = res.json;
-    res.json = function (bodyJson, ...args) {
-      capturedJsonResponse = bodyJson;
-      return originalResJson.apply(res, [bodyJson, ...args]);
-    };
-
+    // Never log response bodies; they can include credentials or user data.
     res.on("finish", () => {
       const duration = Date.now() - start;
       if (path.startsWith("/api")) {
-        let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-        if (capturedJsonResponse) {
-          logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-        }
-
-        if (logLine.length > 80) {
-          logLine = logLine.slice(0, 79) + "…";
-        }
-
-        log(logLine);
+        log(`${req.method} ${path} ${res.statusCode} in ${duration}ms`);
       }
     });
 
@@ -103,6 +86,10 @@ export async function createApp(): Promise<Express> {
   // and Vercel health probes can reach them without hitting rate limits
   // meant for API traffic).
   registerHealthRoutes(app);
+
+  // Rate-limit API traffic without throttling health probes, static assets,
+  // or Vite's development module graph.
+  app.use("/api", globalRateLimiter);
 
   // Serverless-safe cron tick endpoint. No-op unless called by Vercel
   // Cron (or an equivalent external scheduler) with a valid CRON_SECRET.
