@@ -1206,7 +1206,7 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
   });
 
   // Phase 3A: Workflow Versioning API
-  const { versionManager } = await import("./lib/workflow-version");
+  const { versionManager, WorkflowVersionNotFoundError } = await import("./lib/workflow-version");
 
   app.get("/api/workflows/:id/versions", isAuthenticated, async (req: any, res) => {
     try {
@@ -1416,9 +1416,12 @@ Be concise, practical, and provide actionable guidance. When relevant, suggest s
         return res.status(403).json({ error: "Forbidden" });
       }
 
-      const comparison = await versionManager.compareVersions(req.params.v1, req.params.v2);
+      const comparison = await versionManager.compareVersions(req.params.id, req.params.v1, req.params.v2);
       res.json(comparison);
     } catch (error: any) {
+      if (error instanceof WorkflowVersionNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
       res.status(500).json({ error: getErrorMessage(error) });
     }
   });

@@ -35,6 +35,13 @@ interface CreateVersionOptions {
   isActive?: boolean;
 }
 
+export class WorkflowVersionNotFoundError extends Error {
+  constructor() {
+    super("One or both versions not found");
+    this.name = "WorkflowVersionNotFoundError";
+  }
+}
+
 export class WorkflowVersionManager {
   /**
    * Create a new version of a workflow
@@ -242,6 +249,7 @@ export class WorkflowVersionManager {
    * Compare two versions and return differences
    */
   async compareVersions(
+    workflowId: string,
     versionId1: string,
     versionId2: string
   ): Promise<{
@@ -258,14 +266,17 @@ export class WorkflowVersionManager {
       agentsModified: number;
     };
   }> {
-    const version1 = await this.getVersion(versionId1);
-    const version2 = await this.getVersion(versionId2);
+    // Scope both lookups to the workflow the caller already authorized.
+    const findVersion = (id: string) =>
+      db.query.workflowVersions.findFirst({
+        where: and(eq(workflowVersions.id, id), eq(workflowVersions.workflowId, workflowId)),
+      });
+    const version1 = await findVersion(versionId1);
+    const version2 = await findVersion(versionId2);
 
-    if (!version1 || !version2) {
-      throw new Error("One or both versions not found");
-    }
-    if (version1.workflowId !== version2.workflowId) {
-      throw new Error("Versions must belong to the same workflow");
+    // Treat foreign and nonexistent IDs identically, without leaking snapshot data.
+    if (!version1 || !version2 || version1.workflowId !== workflowId || version2.workflowId !== workflowId) {
+      throw new WorkflowVersionNotFoundError();
     }
 
     const data1 = version1.data as WorkflowData;
