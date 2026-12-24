@@ -5,6 +5,27 @@ const ALGORITHM = "aes-256-gcm";
 const KEY_LENGTH = 32;
 const IV_LENGTH = 16;
 const AUTH_TAG_LENGTH = 16;
+const DEVELOPMENT_KEY = "dev-only-key-not-for-production";
+const DEVELOPMENT_SALT = "dev-only-salt-not-for-production";
+
+const PLACEHOLDERS = new Set([
+  DEVELOPMENT_KEY,
+  DEVELOPMENT_SALT,
+  "dev-encryption-key",
+  "dev-encryption-salt",
+  "your-encryption-key-here",
+  "your-encryption-salt-here",
+  "changeme",
+  "change-me",
+  "replace-me",
+  "placeholder",
+]);
+
+function requireProductionSecret(name: string, value: string | undefined): void {
+  if (!value?.trim() || PLACEHOLDERS.has(value.trim().toLowerCase())) {
+    throw new Error(`${name} must be configured with a non-placeholder value in production`);
+  }
+}
 
 /**
  * Derive and cache the encryption key at module load time.
@@ -15,19 +36,27 @@ function deriveEncryptionKey(): Buffer {
   const key = process.env.ENCRYPTION_KEY;
   const salt = process.env.ENCRYPTION_SALT;
 
+  // Never use the publicly known development key or salt to encrypt production secrets.
+  // Validate without normalizing valid secret material: changing its bytes would prevent
+  // decryption of previously stored provider credentials.
+  if (process.env.NODE_ENV === "production") {
+    requireProductionSecret("ENCRYPTION_KEY", key);
+    requireProductionSecret("ENCRYPTION_SALT", salt);
+  }
+
   if (!salt) {
     logger.warn(
       "ENCRYPTION_SALT not set in environment. Using insecure default salt for development only!"
     );
   }
 
-  const effectiveSalt = salt || "dev-only-salt-not-for-production";
+  const effectiveSalt = salt || DEVELOPMENT_SALT;
 
   if (!key) {
     logger.warn(
       "ENCRYPTION_KEY not set in environment. Using insecure default key for development only!"
     );
-    return crypto.scryptSync("dev-only-key-not-for-production", effectiveSalt, KEY_LENGTH);
+    return crypto.scryptSync(DEVELOPMENT_KEY, effectiveSalt, KEY_LENGTH);
   }
 
   return crypto.scryptSync(key, effectiveSalt, KEY_LENGTH);
